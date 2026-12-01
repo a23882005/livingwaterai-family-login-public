@@ -7,6 +7,7 @@ from typing import Protocol
 
 
 _TAIPEI = timezone(timedelta(hours=8))
+LOGIN_VALIDITY = timedelta(hours=24)
 _STATUSES = frozenset(("登入", "登出", "逾時", "未啟用"))
 _HOUSEHOLDS = frozenset(("Arthur", "Joseph", "MOU", "Lilian"))
 _FIELDS = ("Key ", "起始時間 ", "結束時間 ", "Status ")
@@ -25,6 +26,26 @@ class LoginRecord:
     start: str
     end: str
     status: str
+
+    @classmethod
+    def from_verified_at(cls, verified_at: datetime):
+        """Create a login after the caller has verified the current person."""
+        if verified_at.utcoffset() is None:
+            raise ValueError("驗證時間須包含時區")
+        start = verified_at.astimezone(_TAIPEI)
+        return cls(
+            start.strftime("%Y%m%d%H%M%S"),
+            start.strftime("%Y%m%d%H%M"),
+            (start + LOGIN_VALIDITY).strftime("%Y%m%d%H%M"),
+            "登入",
+        )
+
+    def has_standard_duration(self):
+        return _parse_time(self.end, 12) - _parse_time(self.start, 12) == LOGIN_VALIDITY
+
+    def effective_deadline(self):
+        started = _parse_time(self.start, 12)
+        return min(_parse_time(self.end, 12), started + LOGIN_VALIDITY)
 
     @classmethod
     def parse(cls, markdown):
@@ -101,7 +122,7 @@ def check_before_work(
         return CheckResult(False, "Key 不符")
     if record.status != "登入":
         return CheckResult(False, record.status)
-    if now < _parse_time(record.end, 12):
+    if now < record.effective_deadline():
         return CheckResult(True, record.status)
 
     expired = replace(record, status="逾時")
