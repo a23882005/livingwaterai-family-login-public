@@ -44,8 +44,7 @@ class LoginRecord:
         return _parse_time(self.end, 12) - _parse_time(self.start, 12) == LOGIN_VALIDITY
 
     def effective_deadline(self):
-        started = _parse_time(self.start, 12)
-        return min(_parse_time(self.end, 12), started + LOGIN_VALIDITY)
+        return _parse_time(self.end, 12)
 
     @classmethod
     def parse(cls, markdown):
