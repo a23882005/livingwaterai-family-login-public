@@ -51,6 +51,12 @@ def _file_path(household):
 
 def _format_update(previous, markdown):
     record = LoginRecord.parse(markdown)
+    if record.status == "登入":
+        if not record.has_standard_duration():
+            raise ValueError("新登入期限必須為 24 小時")
+        before = LoginRecord.parse(previous)
+        if record.key == before.key and record != before:
+            raise ValueError("既有登入不得以同一 Key 重新啟用或延長")
     newline = "\r\n" if "\r\n" in previous else "\n"
     updated = newline.join(record.render().splitlines())
     return updated + newline if previous.endswith("\n") else updated
