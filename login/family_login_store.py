@@ -9,7 +9,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
-from family_login_check import LoginRecord
+from family_login_check import LoginRecord, check_before_work
 
 
 _FILES = {
@@ -25,6 +25,22 @@ _BRANCH = "main"
 
 class LoginStoreError(RuntimeError):
     """GitHub could not confirm the operation."""
+
+
+class _ConnectorSnapshot:
+    def __init__(self, connector_file, result):
+        self.connector_file = connector_file
+        self.result = result
+        self.update = None
+
+    def read(self, household):
+        return self.connector_file.read_result(self.result)
+
+    def compare_and_set(self, household, version, markdown):
+        self.update = self.connector_file.prepare_update(
+            self.result, version=version, markdown=markdown
+        )
+        return self.update is not None
 
 
 def _file_path(household):
@@ -92,6 +108,18 @@ class GitHubConnectorLoginFile:
             "sha": version,
             "message": f"Update {self._household} login status",
         }
+
+    def check_request(self, result, *, verifier, now=None):
+        """Check a protected request and return any required expiry write.
+
+        A pending write has not changed GitHub. Dispatch it and verify the
+        read-back before reporting that expiry was written.
+        """
+        snapshot = _ConnectorSnapshot(self, result)
+        check = check_before_work(
+            self._household, verifier=verifier, store=snapshot, now=now
+        )
+        return check, snapshot.update
 
     def verify_update(self, result, update):
         if any(update[field] != value for field, value in self.fetch_args().items() if field != "ref"):
