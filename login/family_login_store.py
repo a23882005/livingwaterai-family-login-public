@@ -1,6 +1,7 @@
 """Read and conditionally update the four family login files on GitHub."""
 
 import base64
+from hashlib import sha1
 import json
 import os
 import re
@@ -17,15 +18,87 @@ _FILES = {
     "MOU": "MOU登入檔.md",
     "Lilian": "Lilian登入檔.md",
 }
-_CONTENTS = (
-    "https://api.github.com/repos/a23882005/"
-    "livingwaterai-family-login-public/contents/login/"
-)
+_REPOSITORY = "a23882005/livingwaterai-family-login-public"
+_CONTENTS = f"https://api.github.com/repos/{_REPOSITORY}/contents/"
 _BRANCH = "main"
 
 
 class LoginStoreError(RuntimeError):
     """GitHub could not confirm the operation."""
+
+
+def _file_path(household):
+    if household not in _FILES:
+        raise ValueError("戶別不符")
+    return f"login/{_FILES[household]}"
+
+
+def _format_update(previous, markdown):
+    record = LoginRecord.parse(markdown)
+    newline = "\r\n" if "\r\n" in previous else "\n"
+    updated = newline.join(record.render().splitlines())
+    return updated + newline if previous.endswith("\n") else updated
+
+
+def _blob_sha(markdown):
+    content = markdown.encode("utf-8")
+    return sha1(f"blob {len(content)}\0".encode("ascii") + content).hexdigest()
+
+
+class GitHubConnectorLoginFile:
+    """Build and verify requests for the trusted GitHub connector.
+
+    The caller runs fetch_file, hands its structured result to prepare_update,
+    runs update_file with the returned arguments, then fetches again to verify.
+    Identity checks belong to the existing login flow, before any dispatch.
+    The link_id comes from the runtime's authorized connector, not the user.
+    """
+
+    def __init__(self, household, *, link_id):
+        self._household = household
+        self._link_id = link_id
+        self._path = _file_path(household)
+
+    def fetch_args(self):
+        return {
+            "link_id": self._link_id,
+            "repository_full_name": _REPOSITORY,
+            "path": self._path,
+            "ref": _BRANCH,
+        }
+
+    @staticmethod
+    def read_result(result):
+        try:
+            markdown, version = result["content"], result["sha"]
+            if result["encoding"] != "utf-8" or _blob_sha(markdown) != version:
+                raise ValueError("登入檔版本不符")
+            LoginRecord.parse(markdown)
+        except (AttributeError, KeyError, TypeError, ValueError):
+            raise LoginStoreError("GitHub 連線工具回傳的登入檔或版本不符") from None
+        return markdown, version
+
+    def prepare_update(self, result, *, version, markdown):
+        previous, current_version = self.read_result(result)
+        if version != current_version:
+            return None
+        updated = _format_update(previous, markdown)
+        return {
+            "link_id": self._link_id,
+            "repository_full_name": _REPOSITORY,
+            "path": self._path,
+            "branch": _BRANCH,
+            "content": updated,
+            "sha": version,
+            "message": f"Update {self._household} login status",
+        }
+
+    def verify_update(self, result, update):
+        if any(update[field] != value for field, value in self.fetch_args().items() if field != "ref"):
+            raise LoginStoreError("GitHub 寫入位置不符")
+        expected = update["content"]
+        if update["branch"] != _BRANCH or self.read_result(result) != (expected, _blob_sha(expected)):
+            raise LoginStoreError("GitHub 寫入後讀回不一致")
 
 
 class _NoRedirect(HTTPRedirectHandler):
@@ -71,9 +144,7 @@ class GitHubLoginStore:
 
     @staticmethod
     def _url(household):
-        if household not in _FILES:
-            raise ValueError("戶別不符")
-        return _CONTENTS + quote(_FILES[household], safe="")
+        return _CONTENTS + quote(_file_path(household), safe="/")
 
     def read(self, household):
         url = f"{self._url(household)}?{urlencode({'ref': _BRANCH})}"
@@ -96,17 +167,13 @@ class GitHubLoginStore:
 
     def compare_and_set(self, household, version, markdown):
         url = self._url(household)
-        record = LoginRecord.parse(markdown)
+        LoginRecord.parse(markdown)
         if not self._token:
             raise LoginStoreError("未設定 GitHub 登入庫寫入憑證")
         previous, current_version = self.read(household)
         if current_version != version:
             return False
-        newline = "\r\n" if "\r\n" in previous else "\n"
-        lines = record.render().splitlines()
-        updated = newline.join(lines)
-        if previous.endswith("\n"):
-            updated += newline
+        updated = _format_update(previous, markdown)
         if updated == previous:
             return True
         payload = {
