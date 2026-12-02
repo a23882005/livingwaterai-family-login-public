@@ -1,4 +1,4 @@
-"""Arthur login registration, exact-copy synchronization, and Menu 12 gate.
+"""Arthur login registration, exact-copy synchronization, and menu work gate.
 
 The host supplies the real password verifier, the verified Arthur Space file
 and its conditional writer, and conversation evidence from the platform. The
@@ -6,13 +6,18 @@ host must never fill those interfaces from chat text or a pasted receipt.
 """
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
+import re
 from typing import Callable, Protocol
+from zoneinfo import ZoneInfo
 
 from family_login_check import LoginRecord, LoginStore
 
 HOUSEHOLD = "Arthur"
 ACCOUNT = "AR"
 SPACE_FILENAME = "Arthur登入檔對話驗證檔.md"
+_SUCCESS_TITLE = "🌿 Arthur，登入成功！"
+_LOGIN_NUMBER_LABEL = "本次登入編號："
+_TAIPEI = ZoneInfo("Asia/Taipei")
 
 
 @dataclass(frozen=True, repr=False)
@@ -23,15 +28,46 @@ class VerifiedLoginReceipt:
     expires_at: datetime
 
 
+@dataclass(frozen=True, repr=False)
+class VerifiedLoginReply:
+    receipt: VerifiedLoginReceipt
+    message: str
+
+
+def _success_reply(receipt: VerifiedLoginReceipt) -> VerifiedLoginReply:
+    deadline = receipt.expires_at.astimezone(_TAIPEI)
+    date = f"{deadline.year} 年 {deadline.month} 月 {deadline.day} 日 {deadline:%H:%M:%S}"
+    message = (
+        f"{_SUCCESS_TITLE}\n\n"
+        "已完成本人驗密、24 小時登記及登入證明讀回確認。 ✅\n\n"
+        f"{_LOGIN_NUMBER_LABEL}{receipt.key}\n\n"
+        f"有效至 **{date}（台灣時間）**。\n\n"
+        "☰ **Menu**：輸入「Menu」展開功能選單。\n\n"
+        "💡 **操作小幫手**：輸入「操作小幫手」查看使用指南。"
+    )
+    return VerifiedLoginReply(receipt, message)
+
+
+def _read_login_number(message: str) -> str | None:
+    lines = message.splitlines()
+    if not lines or lines[0] != _SUCCESS_TITLE:
+        return None
+    numbers = [line.removeprefix(_LOGIN_NUMBER_LABEL)
+               for line in lines if line.startswith(_LOGIN_NUMBER_LABEL)]
+    if len(numbers) != 1 or not re.fullmatch(r"Arthur[0-9]{14}", numbers[0]):
+        return None
+    return numbers[0]
+
+
 class ConversationEvidence(Protocol):
     def current_conversation_id(self) -> str | None:
         """Return the platform-supplied current conversation identity."""
 
-    def record_verified_login(self, receipt: VerifiedLoginReceipt) -> None:
-        """Record a receipt authored by this login flow in the original chat."""
+    def record_verified_login(self, reply: VerifiedLoginReply) -> None:
+        """Record the verified login reply and its visible text for its source chat."""
 
-    def read_verified_login(self) -> VerifiedLoginReceipt | None:
-        """Return original platform-verified login evidence for this conversation."""
+    def read_verified_login(self) -> VerifiedLoginReply | None:
+        """Read the original login reply, with its platform-verified provenance."""
 
     def record_pending_sync(self, registered: "RegisteredLogin") -> None:
         """Keep confirmed GitHub registration privately in this original conversation."""
@@ -166,8 +202,9 @@ class ArthurLogin:
         try:
             if self.save_workspace_copy(registered.markdown) != registered.markdown:
                 return Outcome("WORKSPACE_COPY_PENDING")
-            self.conversation.record_verified_login(receipt)
-            if self.conversation.read_verified_login() != receipt:
+            reply = _success_reply(receipt)
+            self.conversation.record_verified_login(reply)
+            if self.conversation.read_verified_login() != reply:
                 return Outcome("CONVERSATION_RECEIPT_PENDING")
         except OSError:
             return Outcome("LOGIN_READBACK_PENDING")
@@ -175,7 +212,7 @@ class ArthurLogin:
             return Outcome("GITHUB_REGISTRATION_CHANGED")
         if self.clock() >= receipt.expires_at:
             return Outcome("LOGIN_EXPIRED")
-        return Outcome("LOGIN_CONFIRMED", f"登入成功｜本次登入編號 {receipt.key}")
+        return Outcome("LOGIN_CONFIRMED", reply.message)
 
     def retry_sync(self) -> Outcome:
         registered = self.conversation.read_pending_sync()
@@ -186,13 +223,18 @@ class ArthurLogin:
     def _verified_receipt(self) -> VerifiedLoginReceipt | None:
         try:
             current = self.conversation.current_conversation_id()
-            receipt = self.conversation.read_verified_login() if current else None
+            reply = self.conversation.read_verified_login() if current else None
         except OSError:
             return None
+        if not isinstance(reply, VerifiedLoginReply):
+            return None
+        receipt = reply.receipt
         if (
             not isinstance(receipt, VerifiedLoginReceipt)
             or receipt.conversation_id != current
             or receipt.client_id != self.client_id
+            or not isinstance(reply.message, str)
+            or _read_login_number(reply.message) != receipt.key
         ):
             return None
         return receipt

@@ -9,17 +9,17 @@
 | `login/family_login_check.py`、`login/family_login_store.py` | 沿用 Arthur 秒級格式、舊 Key 讀取及 GitHub 條件寫入 |
 | `tests/test_arthur_login.py`、`tests/test_menu_work.py` | 隔離驗收 |
 
-驗密成功的台灣時間產生 `ArthurYYYYMMDDHHmmss`，同一秒衝突時由 GitHub 版本條件保護已寫入的那一筆，新的登入需在不同秒確認。GitHub `login/Arthur登入檔.md` 保留 Key、起始時間、結束時間、Status 四欄。程式讀回 GitHub 原文，連同換行複製到 Arthur 的 Space 驗證檔與私有工作區。兩份原文與原對話回件核對後，送出「登入成功｜本次登入編號 <實際 Key>」。Space 中斷時，已確認的原登記用同一個 Key 和期限補存。登出或逾時依原 Key 與 GitHub 當前版本更新，舊對話停止改動已被取代的登記。
+驗密成功的台灣時間產生 `ArthurYYYYMMDDHHmmss`，同一秒衝突時由 GitHub 版本條件保護已寫入的那一筆，新的登入需在不同秒確認。GitHub `login/Arthur登入檔.md` 保留 Key、起始時間、結束時間、Status 四欄。程式讀回 GitHub 原文，連同換行複製到 Arthur 的 Space 驗證檔與私有工作區。兩份原文與原對話回件核對後，顯示「🌿 Arthur，登入成功！」、獨立一行「本次登入編號：<實際 Key>」、台灣到期時間、Menu 及操作小幫手。Space 中斷時，已確認的原登記用同一個 Key 和期限補存。登出或逾時依原 Key 與 GitHub 當前版本更新，舊對話停止改動已被取代的登記。
 
 ## 正式入口銜接
 
-- 正式入口在明確開啟 01–14 工作或執行環境重開後呼叫 `MenuWork.start()`。它查核平台驗證的原對話回件、Space 驗證檔和 GitHub 登入檔，把固定到期時間交給既有 `FamilyMenu`。
+- 正式入口在明確開啟 01–14 工作或執行環境重開後呼叫 `MenuWork.start()`。程式從平台驗證的原對話回件讀取唯一一行「本次登入編號：」，核對回件本身的 Key、Space 驗證檔和 GitHub 登入檔，再把固定到期時間交給既有 `FamilyMenu`。
 - 同一工作後續回覆呼叫 `advance()`，結束或選擇不儲存後呼叫 `finish()`。若執行環境持續運作，後續細項只核對當初保存的到期時間及本對話身分。正式儲存的本人選擇、寫入權限和帳本版本仍依現有業務流程查核。
 - 重新開一項工作即重新查核兩處。不同對話登入後，舊對話在下次查核停住。若正式入口收到可信的登入更換通知，可先結束該工作。15 走獨立登出流程。
 
 ## 測試結果
 
-`python -m unittest discover -s tests -p 'test_*.py' -v` 共 20 個隔離測試。
+`python -m unittest discover -s tests -p 'test_*.py' -v` 共 21 個隔離測試。
 
 | 選單或步驟 | GitHub 讀取 | Space 讀取 | 再驗密 |
 | --- | ---: | ---: | ---: |
@@ -32,6 +32,7 @@
 | 例外 | 核對結果 |
 | --- | --- |
 | 其他對話貼上編號、引用回件、分支繼承回件 | 各案停止續接和登出 |
+| 回件文字原樣貼入、編號更動、編號缺漏、同一回件重複列編號 | 各案在查詢 GitHub 或 Space 前停止續接 |
 | 新對話登入後，舊對話續接或登出 | 各案拒絕，新對話的登記保持有效 |
 | 原期限到達 | 原登記逾時，重試同步同一份原文 |
 | Space 中斷後重試 | 補存原登記，沿用原 Key 和 24 小時期限 |
@@ -43,4 +44,4 @@
 
 在已核對的擁有人私有 Space，透過首頁附件建立四份 Markdown 原檔。四份均讀回原文，Key 與起訖留空，Status 為「未啟用」。首頁顯示四個指定檔名的連結。底層附件檔名由 Space 加上尾碼，目前的檔案介面對原地改名回報找不到檔案。同一份附件的原地版本更新途徑仍待確認。Joseph 現有登入管理頁的內容保留。
 
-正式專案重開後仍缺能辨認本對話驗密回件來源的平臺讀回。候選程式的 `ConversationEvidence` 與 `ArthurSpaceCopy` 分別提供兩項接入介面。Arthur 正式 Instructions、Sources、原登入檔及正式目標等候正式接通及驗收。正式驗收需在同一個 Arthur 對話驗密一次，記下畫面與兩處登記的 Key、原期限和兩個執行環境的證據，再用單獨的 `12` 讀回當期正式目標名稱、版本與筆數。
+已在 Arthur 正式專案設定讀回「Project-only」及「Space access Disabled」。在正式 Sources 頁也確認新增來源選單無 Space。正式 Instructions 仍依私有工作區續接，正式 Sources 仍指向 Google Drive 原件。正式專案重開後仍缺能辨認本對話驗密回件來源的平臺讀回。候選程式的 `ConversationEvidence` 與 `ArthurSpaceCopy` 分別提供兩項接入介面。正式驗收需在同一個 Arthur 對話驗密一次，記下畫面與兩處登記的 Key、原期限和兩個執行環境的證據，再用單獨的 `12` 讀回當期正式目標名稱、版本與筆數。

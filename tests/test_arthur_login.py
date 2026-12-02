@@ -8,10 +8,11 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "login"))
 
-from arthur_login import ArthurLogin, RegisteredLogin, VerifiedLoginReceipt
+from arthur_login import ArthurLogin, RegisteredLogin, VerifiedLoginReceipt, VerifiedLoginReply
 from family_login_check import LoginRecord
 from family_login_store import GitHubConnectorLoginFile, LoginStoreError
 
@@ -80,15 +81,19 @@ class TestConversation:
         data = json.loads(path.read_text())
         return RegisteredLogin(decode_receipt(data["receipt"]), data["markdown"])
 
-    def record_verified_login(self, receipt):
+    def record_verified_login(self, reply):
         path = self.folder / (self.conversation_id + "-receipt.json")
-        path.write_text(json.dumps(encode_receipt(receipt)))
+        path.write_text(json.dumps({
+            "receipt": encode_receipt(reply.receipt),
+            "message": reply.message,
+        }))
 
     def read_verified_login(self):
         path = self.folder / ((self.inherited or self.conversation_id) + "-receipt.json")
         if not path.exists():
             return None
-        return decode_receipt(json.loads(path.read_text()))
+        data = json.loads(path.read_text())
+        return VerifiedLoginReply(decode_receipt(data["receipt"]), data["message"])
 
 
 class Pilot:
@@ -145,12 +150,19 @@ class ArthurLoginTest(unittest.TestCase):
         self.assertIsNone(self.pilot.space.read()[0])
         _, registered, result = self.pilot.login()
         self.assertEqual(self.pilot.verified, 2)
-        self.assertEqual(result.message, "登入成功｜本次登入編號 Arthur20261202125201")
+        self.assertEqual(result.message.split("\n\n"), [
+            "🌿 Arthur，登入成功！",
+            "已完成本人驗密、24 小時登記及登入證明讀回確認。 ✅",
+            "本次登入編號：Arthur20261202125201",
+            "有效至 **2026 年 12 月 3 日 12:52:01（台灣時間）**。",
+            "☰ **Menu**：輸入「Menu」展開功能選單。",
+            "💡 **操作小幫手**：輸入「操作小幫手」查看使用指南。",
+        ])
         self.assertEqual(registered.receipt.expires_at, START + timedelta(hours=24))
         self.assertEqual(self.pilot.github.read()[0], registered.markdown)
         self.assertEqual(self.pilot.space.read()[0], registered.markdown)
         self.assertEqual((self.root / "workspace" / "AR.github-login.md").read_text(), registered.markdown)
-        self.assertEqual(flow.conversation.read_verified_login(), registered.receipt)
+        self.assertEqual(flow.conversation.read_verified_login(), VerifiedLoginReply(registered.receipt, result.message))
 
     def test_fresh_python_process_resumes_original_and_preserves_expiry(self):
         _, registered, _ = self.pilot.login()
@@ -191,29 +203,53 @@ class ArthurLoginTest(unittest.TestCase):
         self.assertEqual(first.finish_login(reg).status, "LOGIN_CONFIRMED")
 
     def test_paste_quote_and_inherited_assistant_receipt_do_not_authorize(self):
-        _, reg, _ = self.pilot.login()
+        _, reg, result = self.pilot.login()
         pasted = self.pilot.flow("pasted")
         pasted.conversation.pasted_text = reg.receipt.key
         quoted = self.pilot.flow("quoted")
-        quoted.conversation.pasted_text = "> 登入成功｜本次登入編號 " + reg.receipt.key
+        quoted.conversation.pasted_text = "\n".join("> " + line for line in result.message.splitlines())
         fork = self.pilot.flow("fork", inherited="original")
         for flow in (pasted, quoted, fork):
             with self.subTest(conversation=flow.conversation.conversation_id):
                 self.assertEqual(flow.resume().status, "ORIGINAL_CONVERSATION_RECEIPT_UNAVAILABLE")
                 self.assertEqual(flow.logout().status, "ORIGINAL_CONVERSATION_RECEIPT_UNAVAILABLE")
 
+    def test_visible_number_must_be_unique_and_match_verified_reply_key(self):
+        flow, reg, result = self.pilot.login()
+        label = "本次登入編號："
+        visible_line = label + reg.receipt.key
+        cases = {
+            "full text without provenance": result.message,
+            "changed number": VerifiedLoginReply(reg.receipt, result.message.replace(
+                visible_line, label + "Arthur20261202125202")),
+            "missing line": VerifiedLoginReply(reg.receipt, result.message.replace(visible_line, "")),
+            "ambiguous duplicate": VerifiedLoginReply(reg.receipt, result.message + "\n\n" + visible_line),
+        }
+        for name, reply in cases.items():
+            with (
+                self.subTest(name=name),
+                patch.object(flow.conversation, "read_verified_login", return_value=reply),
+                patch.object(self.pilot.github, "read", side_effect=AssertionError("unexpected GitHub read")),
+                patch.object(self.pilot.space, "read", side_effect=AssertionError("unexpected Space read")),
+            ):
+                outcome = flow.authorize_work()
+                self.assertEqual(outcome.status, "ORIGINAL_CONVERSATION_RECEIPT_UNAVAILABLE")
+                self.assertIsNone(outcome.auth)
+
     def test_space_copy_can_resume_same_operation_in_a_fresh_flow(self):
         flow = self.pilot.flow()
         reg = flow.register_login(flow.prepare_login("fixture-only"))
         self.pilot.space.interrupt = True
-        self.assertEqual(flow.finish_login(reg).status, "SPACE_COPY_PENDING")
+        interrupted = flow.finish_login(reg)
+        self.assertEqual(interrupted.status, "SPACE_COPY_PENDING")
+        self.assertIsNone(interrupted.message)
         self.assertIsNone(flow.conversation.read_verified_login())
         self.assertEqual(self.pilot.github.read(), (reg.markdown, "1"))
         self.pilot.space.interrupt = False
         next_flow = Pilot(self.root).flow()
         result = next_flow.retry_sync()
         self.assertEqual(result.status, "LOGIN_CONFIRMED")
-        self.assertEqual(next_flow.conversation.read_verified_login(), reg.receipt)
+        self.assertEqual(next_flow.conversation.read_verified_login(), VerifiedLoginReply(reg.receipt, result.message))
         self.assertEqual(self.pilot.github.read(), (reg.markdown, "1"))
         self.assertEqual(self.pilot.space.read()[0], reg.markdown)
         self.assertEqual(self.pilot.verified, 1)
