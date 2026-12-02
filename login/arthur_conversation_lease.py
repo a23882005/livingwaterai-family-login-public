@@ -2,12 +2,7 @@
 
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-import json
-import os
-from pathlib import Path
 import re
-from tempfile import NamedTemporaryFile
-from uuid import uuid4
 
 
 _TAIPEI = timezone(timedelta(hours=8))
@@ -41,51 +36,6 @@ class Snapshot:
         if payload.get("encoding") != "utf-8" or not payload.get("sha"):
             raise ValueError("ARTHUR_GITHUB_RECORD_UNAVAILABLE")
         return cls(payload["sha"], LoginRecord.parse(payload["content"]))
-
-
-@dataclass(frozen=True)
-class Connection:
-    """Supplied only by the host, bound to the original conversation."""
-
-    conversation_id: str
-    key: str
-
-
-class PrivateConversation:
-    """Use the host's private work directory for this conversation only."""
-
-    def __init__(self, workspace):
-        root = Path(workspace).absolute()
-        if not root.is_dir() or root.resolve() != root:
-            raise PermissionError("ARTHUR_PRIVATE_WORKSPACE_UNAVAILABLE")
-        self.path = root / ".arthur-active-conversation.json"
-
-    def load(self):
-        if self.path.is_symlink():
-            raise PermissionError("ARTHUR_PRIVATE_WORKSPACE_UNAVAILABLE")
-        try:
-            fields = json.loads(self.path.read_bytes())
-        except FileNotFoundError:
-            return None
-        if not re.fullmatch(r"[0-9a-f]{32}", fields.get("conversation_id", "")) or not _KEY.fullmatch(fields.get("key", "")):
-            raise PermissionError("ARTHUR_PRIVATE_WORKSPACE_UNAVAILABLE")
-        return Connection(fields["conversation_id"], fields["key"])
-
-    def save(self, connection):
-        if self.path.is_symlink():
-            raise PermissionError("ARTHUR_PRIVATE_WORKSPACE_UNAVAILABLE")
-        with NamedTemporaryFile(dir=self.path.parent, delete=False) as tempfile:
-            temporary = Path(tempfile.name)
-            body = {"conversation_id": connection.conversation_id, "key": connection.key}
-            try:
-                tempfile.write(json.dumps(body).encode("utf-8"))
-                tempfile.flush()
-                os.replace(temporary, self.path)
-            finally:
-                temporary.unlink(missing_ok=True)
-
-    def fresh_id(self):
-        return uuid4().hex
 
 
 @dataclass(frozen=True)
@@ -133,13 +83,12 @@ def prepare_login(prompt, current_conversation_id, current, *, confirmed, now):
     return Change(current.version, LoginRecord(key, "登入"), current_conversation_id)
 
 
-def complete_login(change, actual, current_conversation_id, *, save_connection):
-    """Persist trusted host evidence before returning a visible receipt."""
+def complete_login(change, actual, current_conversation_id):
+    """Return a receipt for the host to attach to the original conversation."""
     change.verify(actual)
     if (current_conversation_id != change.conversation_id
             or not current_conversation_id or actual.record.status != "登入"):
         raise PermissionError("ARTHUR_CONVERSATION_SOURCE_UNAVAILABLE")
-    save_connection(Connection(current_conversation_id, actual.record.key))
     return f"{_HEADER}\n{actual.record.key}"
 
 
@@ -168,7 +117,7 @@ class OriginalLoginReply:
 
 
 def authorize(verified_replies, current_conversation_id, snapshot, *, client_id):
-    """Authorize menu 12 using original replies, in oldest-to-newest order."""
+    """Authorize a new menu work item from the host's ordered original replies."""
     if not current_conversation_id or verified_replies is None:
         raise PermissionError("ARTHUR_CONVERSATION_SOURCE_UNAVAILABLE")
     latest_reply = next(
@@ -189,17 +138,6 @@ def authorize(verified_replies, current_conversation_id, snapshot, *, client_id)
     return MenuAuthorization(client_id)
 
 
-def authorize_private_connection(connection, current_conversation_id, original_receipt, snapshot, *, client_id):
-    if (not isinstance(connection, Connection) or not current_conversation_id
-            or connection.conversation_id != current_conversation_id):
-        raise PermissionError("ARTHUR_CONVERSATION_SOURCE_UNAVAILABLE")
-    if receipt_number(original_receipt) != connection.key:
-        raise PermissionError("ARTHUR_LOGIN_RECEIPT_MISMATCH")
-    if snapshot.record != LoginRecord(connection.key, "登入"):
-        raise PermissionError("ARTHUR_CONVERSATION_NO_LONGER_ACTIVE")
-    return MenuAuthorization(client_id)
-
-
-def prepare_logout(connection, current_conversation_id, original_receipt, snapshot, *, client_id):
-    authorize_private_connection(connection, current_conversation_id, original_receipt, snapshot, client_id=client_id)
+def prepare_logout(verified_replies, current_conversation_id, snapshot, *, client_id):
+    authorize(verified_replies, current_conversation_id, snapshot, client_id=client_id)
     return Change(snapshot.version, LoginRecord(snapshot.record.key, "登出"), current_conversation_id)
