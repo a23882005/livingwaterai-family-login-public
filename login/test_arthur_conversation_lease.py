@@ -1,119 +1,72 @@
 from datetime import datetime, timezone
-from pathlib import Path
-import subprocess
-import sys
-from tempfile import TemporaryDirectory
 import unittest
 
-from arthur_conversation_lease import (
-    LoginRecord,
-    OriginalLoginReply,
-    Snapshot,
-    authorize,
-    complete_login,
-    prepare_login,
-    prepare_logout,
-    prompt_to_login,
-)
+import arthur_conversation_lease as lease
 
 
-class ArthurMenuLoginTest(unittest.TestCase):
-    current_id = "test-original-conversation"
-    old_key = "Arthur20990101000000"
-    active_key = "Arthur20990101000001"
-    header = "登入成功｜本次登入編號："
+class ArthurContinuationTest(unittest.TestCase):
+    key = "Arthur20990101000001"
+    older_key = "Arthur20990101000000"
 
-    def reply(self, key, conversation_id=None):
-        return OriginalLoginReply(conversation_id or self.current_id, f"{self.header}\n{key}")
+    def receipt(self, key):
+        return f"登入成功｜本次登入編號：\n{key}"
 
-    def login(self, replies, status="登入", current_id=current_id):
-        snapshot = Snapshot("test-blob", LoginRecord(self.active_key, status))
-        return authorize(replies, current_id, snapshot, client_id="test-client")
+    def snapshot(self, key=None, status="登入", version="test-blob"):
+        return lease.Snapshot(version, lease.LoginRecord(key or self.key, status))
 
-    def test_only_the_most_recent_original_reply_is_used(self):
-        result = self.login([self.reply(self.old_key), self.reply(self.active_key)])
-        self.assertEqual(result.require_login(), "AR")
-        self.assertEqual(result.client_id, "test-client")
+    def test_matching_continuation_returns_no_private_authority(self):
+        payload = {
+            "sha": "test-blob",
+            "encoding": "utf-8",
+            "content": self.snapshot().record.markdown(),
+        }
+        snapshot = lease.Snapshot.from_github(payload)
+        self.assertIsNone(lease.check_continuation(self.receipt(self.key), snapshot))
+        self.assertFalse(hasattr(lease, "MenuAuthorization"))
+        self.assertFalse(hasattr(lease, "authorize"))
 
-    def test_latest_mismatch_does_not_retry_an_earlier_matching_reply(self):
+    def test_mismatched_latest_reply_stops(self):
         with self.assertRaisesRegex(PermissionError, "LOGIN_RECEIPT_MISMATCH"):
-            self.login([self.reply(self.active_key), self.reply(self.old_key)])
+            lease.check_continuation(self.receipt(self.older_key), self.snapshot())
 
-    def test_malformed_latest_reply_does_not_retry_an_earlier_matching_reply(self):
-        with self.assertRaisesRegex(ValueError, "LOGIN_RECEIPT_FORMAT"):
-            self.login([self.reply(self.active_key), self.reply("invalid-number")])
-
-    def test_user_text_and_other_conversations_are_not_original_replies(self):
-        pasted = f"{self.header}\n{self.active_key}"
-        inherited = self.reply(self.active_key, conversation_id="test-other-conversation")
-        with self.assertRaisesRegex(PermissionError, "ORIGINAL_LOGIN_REPLY_MISSING"):
-            self.login([pasted, inherited])
-
-    def test_missing_platform_origin_is_distinct_from_missing_reply(self):
-        with self.assertRaisesRegex(PermissionError, "CONVERSATION_SOURCE_UNAVAILABLE"):
-            self.login(None)
-
-    def test_logged_out_registration_is_rejected(self):
+    def test_logged_out_state_stops(self):
         with self.assertRaisesRegex(PermissionError, "CONVERSATION_NO_LONGER_ACTIVE"):
-            self.login([self.reply(self.active_key)], status="登出")
+            lease.check_continuation(self.receipt(self.key), self.snapshot(status="登出"))
 
-    def test_new_process_uses_only_verified_reply_and_github_snapshot(self):
-        module_dir = str(Path(__file__).resolve().parent)
-        code = """
-import sys
-sys.path.insert(0, sys.argv[1])
-from arthur_conversation_lease import LoginRecord, OriginalLoginReply, Snapshot, authorize
-conversation, content, key = sys.argv[2:]
-reply = OriginalLoginReply(conversation, content)
-snapshot = Snapshot("test-blob", LoginRecord(key, "登入"))
-print(authorize([reply], conversation, snapshot, client_id="test-client").require_login())
-"""
-        with TemporaryDirectory() as workdir:
-            result = subprocess.run(
-                [
-                    sys.executable,
-                    "-B",
-                    "-c",
-                    code,
-                    module_dir,
-                    self.current_id,
-                    self.reply(self.active_key).text,
-                    self.active_key,
-                ],
-                cwd=workdir,
-                check=True,
-                capture_output=True,
-                text=True,
-            )
-            self.assertEqual(list(Path(workdir).iterdir()), [])
-        self.assertEqual(result.stdout.strip(), "AR")
+    def test_missing_reply_stops(self):
+        with self.assertRaisesRegex(PermissionError, "ORIGINAL_LOGIN_REPLY_MISSING"):
+            lease.check_continuation(None, self.snapshot())
 
-    def test_login_completion_returns_original_receipt_after_github_readback(self):
-        previous = Snapshot("before", LoginRecord(self.old_key, "登出"))
-        prompt = prompt_to_login(self.current_id, previous)
-        change = prepare_login(
-            prompt,
-            self.current_id,
-            previous,
-            confirmed=True,
-            now=datetime(2099, 1, 2, tzinfo=timezone.utc),
-        )
-        actual = Snapshot("after", change.record)
-        self.assertEqual(
-            complete_login(change, actual, self.current_id),
-            f"{self.header}\n{change.record.key}",
-        )
+    def test_malformed_reply_stops(self):
+        with self.assertRaisesRegex(ValueError, "LOGIN_RECEIPT_FORMAT"):
+            lease.check_continuation("> " + self.receipt(self.key), self.snapshot())
 
-    def test_logout_only_changes_status_of_the_matching_registration(self):
-        snapshot = Snapshot("test-blob", LoginRecord(self.active_key, "登入"))
-        change = prepare_logout(
-            [self.reply(self.active_key)],
-            self.current_id,
-            snapshot,
-            client_id="test-client",
+    def test_login_receipt_requires_matching_github_readback(self):
+        previous = self.snapshot(self.older_key, status="登出")
+        now = datetime(2099, 1, 2, tzinfo=timezone.utc)
+        change = lease.prepare_login(
+            lease.prompt_to_login(previous), previous, confirmed=True, now=now
         )
+        actual = lease.Snapshot("after", change.record)
+        self.assertEqual(lease.complete_login(change, actual), self.receipt(change.record.key))
+        with self.assertRaisesRegex(ValueError, "GITHUB_READBACK_MISMATCH"):
+            lease.complete_login(change, previous)
+
+    def test_new_registration_requires_confirmation_and_current_snapshot(self):
+        before = self.snapshot(self.older_key, status="登出")
+        prompt = lease.prompt_to_login(before)
+        now = datetime(2099, 1, 2, tzinfo=timezone.utc)
+        self.assertIsNone(lease.prepare_login(prompt, before, confirmed=False, now=now))
+        with self.assertRaisesRegex(PermissionError, "SELECTION_CHANGED"):
+            lease.prepare_login(prompt, self.snapshot(), confirmed=True, now=now)
+
+    def test_logout_keeps_key_and_uses_compare_and_swap_version(self):
+        snapshot = self.snapshot()
+        change = lease.prepare_logout(self.receipt(self.key), snapshot)
         self.assertEqual(change.version, snapshot.version)
-        self.assertEqual(change.record, LoginRecord(self.active_key, "登出"))
+        self.assertEqual(change.record, lease.LoginRecord(self.key, "登出"))
+        with self.assertRaisesRegex(PermissionError, "LOGIN_RECEIPT_MISMATCH"):
+            lease.prepare_logout(self.receipt(self.older_key), snapshot)
 
 
 if __name__ == "__main__":
