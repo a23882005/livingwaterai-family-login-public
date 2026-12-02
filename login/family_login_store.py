@@ -100,6 +100,8 @@ class GitHubConnectorLoginFile:
             raise LoginStoreError("GitHub 未回傳更新所需的版本欄位")
         if version != current_version:
             return None
+        if not LoginRecord.parse(markdown).matches_household(self._household):
+            raise LoginStoreError("登入檔 Key 戶別不符")
         updated = _format_update(previous, markdown)
         return {
             "link_id": self._link_id,
@@ -195,7 +197,9 @@ class GitHubLoginStore:
 
     def compare_and_set(self, household, version, markdown):
         url = self._url(household)
-        LoginRecord.parse(markdown)
+        requested = LoginRecord.parse(markdown)
+        if not requested.matches_household(household):
+            raise LoginStoreError("登入檔 Key 戶別不符")
         if not self._token:
             raise LoginStoreError("未設定 GitHub 登入庫寫入憑證")
         previous, current_version = self.read(household)
@@ -219,6 +223,10 @@ class GitHubLoginStore:
                 return False
             raise LoginStoreError(f"GitHub 寫入登入檔失敗（HTTP {error.code}）") from None
         except LoginStoreError:
+            # An identical same-second Arthur login might belong to a competing
+            # conversation. Only the successful write can establish a new login.
+            if requested.key.startswith("Arthur") and requested.status == "登入":
+                raise
             observed, _ = self.read(household)
             if observed == updated:
                 return True

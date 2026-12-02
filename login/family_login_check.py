@@ -11,6 +11,7 @@ LOGIN_VALIDITY = timedelta(hours=24)
 _STATUSES = frozenset(("登入", "登出", "逾時", "未啟用"))
 _HOUSEHOLDS = frozenset(("Arthur", "Joseph", "MOU", "Lilian"))
 _FIELDS = ("Key ", "起始時間 ", "結束時間 ", "Status ")
+_ARTHUR_PREFIX = "Arthur"
 
 
 def _parse_time(value, digits):
@@ -28,11 +29,15 @@ class LoginRecord:
     status: str
 
     @classmethod
-    def from_verified_at(cls, verified_at: datetime):
+    def from_verified_at(cls, verified_at: datetime, *, household: str | None = None):
         """Create a login after the caller has verified the current person."""
         if verified_at.utcoffset() is None:
             raise ValueError("驗證時間須包含時區")
         start = verified_at.astimezone(_TAIPEI)
+        if household == _ARTHUR_PREFIX:
+            stamp = start.strftime("%Y%m%d%H%M%S")
+            return cls(_ARTHUR_PREFIX + stamp, stamp,
+                       (start + LOGIN_VALIDITY).strftime("%Y%m%d%H%M%S"), "登入")
         return cls(
             start.strftime("%Y%m%d%H%M%S"),
             start.strftime("%Y%m%d%H%M"),
@@ -41,11 +46,16 @@ class LoginRecord:
         )
 
     def has_standard_duration(self):
-        return _parse_time(self.end, 12) - _parse_time(self.start, 12) == LOGIN_VALIDITY
+        digits = 14 if self.key.startswith(_ARTHUR_PREFIX) else 12
+        return _parse_time(self.end, digits) - _parse_time(self.start, digits) == LOGIN_VALIDITY
 
     def effective_deadline(self):
-        started = _parse_time(self.start, 12)
-        return min(_parse_time(self.end, 12), started + LOGIN_VALIDITY)
+        digits = 14 if self.key.startswith(_ARTHUR_PREFIX) else 12
+        started = _parse_time(self.start, digits)
+        return min(_parse_time(self.end, digits), started + LOGIN_VALIDITY)
+
+    def matches_household(self, household):
+        return household == _ARTHUR_PREFIX or not self.key.startswith(_ARTHUR_PREFIX)
 
     @classmethod
     def parse(cls, markdown):
@@ -59,11 +69,15 @@ class LoginRecord:
             raise ValueError("登入檔 Status 不符")
         if record.status == "未啟用" and not any((record.key, record.start, record.end)):
             return record
-        _parse_time(record.key, 14)
-        start = _parse_time(record.start, 12)
-        end = _parse_time(record.end, 12)
-        if record.key[:12] != record.start or end <= start:
+        key = record.key.removeprefix(_ARTHUR_PREFIX)
+        digits = 14 if key != record.key else 12
+        _parse_time(key, 14)
+        start = _parse_time(record.start, digits)
+        end = _parse_time(record.end, digits)
+        if key[:digits] != record.start or end <= start:
             raise ValueError("登入檔 Key 或起訖時間不一致")
+        if digits == 14 and end - start != LOGIN_VALIDITY:
+            raise ValueError("Arthur 登入期限須完整保存原始 24 小時")
         return record
 
     def render(self):
@@ -118,7 +132,7 @@ def check_before_work(
 
     markdown, version = store.read(household)
     record = LoginRecord.parse(markdown)
-    if record.key != verified_key:
+    if not record.matches_household(household) or record.key != verified_key:
         return CheckResult(False, "Key 不符")
     if record.status != "登入":
         return CheckResult(False, record.status)
