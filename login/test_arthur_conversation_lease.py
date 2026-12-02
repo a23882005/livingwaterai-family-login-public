@@ -1,3 +1,4 @@
+from datetime import datetime, timezone
 from pathlib import Path
 import subprocess
 import sys
@@ -5,16 +6,18 @@ from tempfile import TemporaryDirectory
 import unittest
 
 from arthur_conversation_lease import (
-    Connection,
     LoginRecord,
     OriginalLoginReply,
     Snapshot,
     authorize,
-    authorize_private_connection,
+    complete_login,
+    prepare_login,
+    prepare_logout,
+    prompt_to_login,
 )
 
 
-class ArthurMenu12Test(unittest.TestCase):
+class ArthurMenuLoginTest(unittest.TestCase):
     current_id = "test-original-conversation"
     old_key = "Arthur20990101000000"
     active_key = "Arthur20990101000001"
@@ -85,17 +88,32 @@ print(authorize([reply], conversation, snapshot, client_id="test-client").requir
             self.assertEqual(list(Path(workdir).iterdir()), [])
         self.assertEqual(result.stdout.strip(), "AR")
 
-    def test_other_menu_path_still_authorizes_with_existing_private_evidence(self):
-        connection = Connection(self.current_id, self.active_key)
-        snapshot = Snapshot("test-blob", LoginRecord(self.active_key, "登入"))
-        result = authorize_private_connection(
-            connection,
+    def test_login_completion_returns_original_receipt_after_github_readback(self):
+        previous = Snapshot("before", LoginRecord(self.old_key, "登出"))
+        prompt = prompt_to_login(self.current_id, previous)
+        change = prepare_login(
+            prompt,
             self.current_id,
-            self.reply(self.active_key).text,
+            previous,
+            confirmed=True,
+            now=datetime(2099, 1, 2, tzinfo=timezone.utc),
+        )
+        actual = Snapshot("after", change.record)
+        self.assertEqual(
+            complete_login(change, actual, self.current_id),
+            f"{self.header}\n{change.record.key}",
+        )
+
+    def test_logout_only_changes_status_of_the_matching_registration(self):
+        snapshot = Snapshot("test-blob", LoginRecord(self.active_key, "登入"))
+        change = prepare_logout(
+            [self.reply(self.active_key)],
+            self.current_id,
             snapshot,
             client_id="test-client",
         )
-        self.assertEqual(result.require_login(), "AR")
+        self.assertEqual(change.version, snapshot.version)
+        self.assertEqual(change.record, LoginRecord(self.active_key, "登出"))
 
 
 if __name__ == "__main__":
