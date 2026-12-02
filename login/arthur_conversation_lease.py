@@ -64,12 +64,25 @@ class PrivateConversation:
         if self.path.is_symlink():
             raise PermissionError("ARTHUR_PRIVATE_WORKSPACE_UNAVAILABLE")
         try:
-            fields = json.loads(self.path.read_bytes())
+            body = self.path.read_bytes()
         except FileNotFoundError:
             return None
-        if not re.fullmatch(r"[0-9a-f]{32}", fields.get("conversation_id", "")) or not _KEY.fullmatch(fields.get("key", "")):
-            raise PermissionError("ARTHUR_PRIVATE_WORKSPACE_UNAVAILABLE")
-        return Connection(fields["conversation_id"], fields["key"])
+        except OSError as error:
+            raise PermissionError("ARTHUR_CONVERSATION_PROOF_READ_FAILED") from error
+        try:
+            fields = json.loads(body)
+        except (json.JSONDecodeError, UnicodeDecodeError) as error:
+            raise PermissionError("ARTHUR_CONVERSATION_PROOF_INVALID") from error
+        if not isinstance(fields, dict):
+            raise PermissionError("ARTHUR_CONVERSATION_PROOF_INVALID")
+        conversation_id = fields.get("conversation_id")
+        key = fields.get("key")
+        if (not isinstance(conversation_id, str)
+                or not re.fullmatch(r"[0-9a-f]{32}", conversation_id)
+                or not isinstance(key, str)
+                or not _KEY.fullmatch(key)):
+            raise PermissionError("ARTHUR_CONVERSATION_PROOF_INVALID")
+        return Connection(conversation_id, key)
 
     def save(self, connection):
         if self.path.is_symlink():
@@ -133,13 +146,23 @@ def prepare_login(prompt, current_conversation_id, current, *, confirmed, now):
     return Change(current.version, LoginRecord(key, "登入"), current_conversation_id)
 
 
-def complete_login(change, actual, current_conversation_id, *, save_connection):
-    """Persist trusted host evidence before returning a visible receipt."""
+def complete_login(change, actual, current_conversation_id, *, save_connection, load_connection):
+    """Return a receipt only after reading back the matching host evidence."""
     change.verify(actual)
     if (current_conversation_id != change.conversation_id
             or not current_conversation_id or actual.record.status != "登入"):
         raise PermissionError("ARTHUR_CONVERSATION_SOURCE_UNAVAILABLE")
-    save_connection(Connection(current_conversation_id, actual.record.key))
+    expected = Connection(current_conversation_id, actual.record.key)
+    try:
+        save_connection(expected)
+    except OSError as error:
+        raise PermissionError("ARTHUR_CONVERSATION_PROOF_SAVE_FAILED") from error
+
+    restored = load_connection()
+    if restored is None:
+        raise PermissionError("ARTHUR_CONVERSATION_PROOF_READBACK_MISSING")
+    if not isinstance(restored, Connection) or restored != expected:
+        raise PermissionError("ARTHUR_CONVERSATION_PROOF_READBACK_MISMATCH")
     return f"{_HEADER}\n{actual.record.key}"
 
 
@@ -160,9 +183,14 @@ class MenuAuthorization:
 
 
 def authorize(connection, current_conversation_id, original_receipt, snapshot, *, client_id):
-    if (not isinstance(connection, Connection) or not current_conversation_id
-            or connection.conversation_id != current_conversation_id):
+    if not current_conversation_id:
         raise PermissionError("ARTHUR_CONVERSATION_SOURCE_UNAVAILABLE")
+    if connection is None:
+        raise PermissionError("ARTHUR_CONVERSATION_PROOF_MISSING")
+    if not isinstance(connection, Connection):
+        raise PermissionError("ARTHUR_CONVERSATION_PROOF_INVALID")
+    if connection.conversation_id != current_conversation_id:
+        raise PermissionError("ARTHUR_CONVERSATION_MISMATCH")
     if receipt_number(original_receipt) != connection.key:
         raise PermissionError("ARTHUR_LOGIN_RECEIPT_MISMATCH")
     if snapshot.record != LoginRecord(connection.key, "登入"):
