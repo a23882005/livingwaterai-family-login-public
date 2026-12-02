@@ -41,6 +41,6 @@
 
 ## Arthur 正式停點
 
-已確認的 [Joseph｜活水 AI 登入管理 Space](https://chatgpt.com/spaces/page_space_b1e0c953374481918b41d6d80b9a390b?view=pages) 為擁有人私有。四份 `<戶名>登入檔對話驗證檔.md` 的原始檔寫入目的地均回報找不到位置。Space 的內容頁提供 Page 和 Slides，原始 `.md` 上傳入口目前未取得。Joseph 現有頁面未更動。四份原檔連結待實際建立及讀回。
+在已核對的擁有人私有 Space，透過首頁附件建立四份 Markdown 原檔。四份均讀回原文，Key 與起訖留空，Status 為「未啟用」。首頁顯示四個指定檔名的連結。底層附件檔名由 Space 加上尾碼，目前的檔案介面對原地改名回報找不到檔案。同一份附件的原地版本更新途徑仍待確認。Joseph 現有登入管理頁的內容保留。
 
 正式專案重開後仍缺能辨認本對話驗密回件來源的平臺讀回。候選程式的 `ConversationEvidence` 與 `ArthurSpaceCopy` 分別提供兩項接入介面。Arthur 正式 Instructions、Sources、原登入檔及正式目標等候正式接通及驗收。正式驗收需在同一個 Arthur 對話驗密一次，記下畫面與兩處登記的 Key、原期限和兩個執行環境的證據，再用單獨的 `12` 讀回當期正式目標名稱、版本與筆數。
