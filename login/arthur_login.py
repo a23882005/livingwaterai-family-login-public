@@ -12,7 +12,7 @@ from family_login_check import LoginRecord, LoginStore
 
 HOUSEHOLD = "Arthur"
 ACCOUNT = "AR"
-SPACE_FILENAME = "Arthur登入檔對話副本.md"
+SPACE_FILENAME = "Arthur登入檔對話驗證檔.md"
 
 
 @dataclass(frozen=True, repr=False)
@@ -205,13 +205,17 @@ class ArthurLogin:
             and record.effective_deadline() == receipt.expires_at
         )
 
-    def resume(self) -> Outcome:
-        """Authorize a fresh Menu 12 only after all three originals agree."""
+    def authorize_work(self) -> Outcome:
+        """Read Space then GitHub once on a normal, active work entry."""
         receipt = self._verified_receipt()
         if receipt is None:
             return Outcome("ORIGINAL_CONVERSATION_RECEIPT_UNAVAILABLE")
         if self.space is None:
             return Outcome("SPACE_DESTINATION_UNVERIFIED")
+        try:
+            space_text, _ = self.space.read()
+        except OSError:
+            return Outcome("SPACE_COPY_UNAVAILABLE")
         markdown, _ = self.github.read(HOUSEHOLD)
         record = LoginRecord.parse(markdown)
         if not self._matches(receipt, record):
@@ -221,19 +225,20 @@ class ArthurLogin:
             return Outcome(pending or "LOGIN_INACTIVE")
         if self.clock() >= receipt.expires_at:
             return self._close(receipt, "逾時")
-        try:
-            space_text, _ = self.space.read()
-        except OSError:
-            return Outcome("SPACE_COPY_UNAVAILABLE")
         if space_text != markdown:
             return Outcome("SPACE_COPY_MISMATCH")
-        if self.github.read(HOUSEHOLD)[0] != markdown:
-            return Outcome("GITHUB_REGISTRATION_CHANGED")
         if self.clock() >= receipt.expires_at:
             return self._close(receipt, "逾時")
-        return Outcome("MENU12_AUTHORIZED", auth=ArthurMenuAuthorization(
+        return Outcome("MENU_WORK_AUTHORIZED", auth=ArthurMenuAuthorization(
             receipt.client_id, receipt.expires_at, self.clock
         ))
+
+    def resume(self) -> Outcome:
+        """Retain the existing isolated Menu 12 entry result contract."""
+        result = self.authorize_work()
+        if result.auth is None:
+            return result
+        return replace(result, status="MENU12_AUTHORIZED")
 
     def logout(self) -> Outcome:
         receipt = self._verified_receipt()
