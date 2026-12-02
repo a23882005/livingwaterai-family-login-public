@@ -1,10 +1,8 @@
 """Read and conditionally update the four family login files on GitHub."""
 
 import base64
-from hashlib import sha1
 import json
 import os
-import re
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode
 from urllib.request import HTTPRedirectHandler, Request, build_opener
@@ -62,11 +60,6 @@ def _format_update(previous, markdown):
     return updated + newline if previous.endswith("\n") else updated
 
 
-def _blob_sha(markdown):
-    content = markdown.encode("utf-8")
-    return sha1(f"blob {len(content)}\0".encode("ascii") + content).hexdigest()
-
-
 class GitHubConnectorLoginFile:
     """Build and verify requests for the trusted GitHub connector.
 
@@ -92,16 +85,19 @@ class GitHubConnectorLoginFile:
     @staticmethod
     def read_result(result):
         try:
-            markdown, version = result["content"], result["sha"]
-            if result["encoding"] != "utf-8" or _blob_sha(markdown) != version:
-                raise ValueError("登入檔版本不符")
+            markdown = result["content"]
+            if result["encoding"] != "utf-8" or not isinstance(markdown, str):
+                raise ValueError("登入檔格式不符")
             LoginRecord.parse(markdown)
+            version = result.get("sha")
         except (AttributeError, KeyError, TypeError, ValueError):
-            raise LoginStoreError("GitHub 連線工具回傳的登入檔或版本不符") from None
+            raise LoginStoreError("GitHub 連線工具回傳的登入檔格式不符") from None
         return markdown, version
 
     def prepare_update(self, result, *, version, markdown):
         previous, current_version = self.read_result(result)
+        if not isinstance(current_version, str) or not current_version:
+            raise LoginStoreError("GitHub 未回傳更新所需的版本欄位")
         if version != current_version:
             return None
         updated = _format_update(previous, markdown)
@@ -131,7 +127,7 @@ class GitHubConnectorLoginFile:
         if any(update[field] != value for field, value in self.fetch_args().items() if field != "ref"):
             raise LoginStoreError("GitHub 寫入位置不符")
         expected = update["content"]
-        if update["branch"] != _BRANCH or self.read_result(result) != (expected, _blob_sha(expected)):
+        if update["branch"] != _BRANCH or self.read_result(result)[0] != expected:
             raise LoginStoreError("GitHub 寫入後讀回不一致")
 
 
@@ -187,17 +183,15 @@ class GitHubLoginStore:
         except HTTPError as error:
             raise LoginStoreError(f"GitHub 讀取登入檔失敗（HTTP {error.code}）") from None
         try:
-            sha = file["sha"]
+            version = file.get("sha")
             if file["type"] != "file" or file["encoding"] != "base64":
                 raise ValueError("登入檔類型不符")
-            if not re.fullmatch(r"[0-9a-f]{40}", sha):
-                raise ValueError("登入檔版本不符")
             encoded = "".join(file["content"].splitlines())
             markdown = base64.b64decode(encoded, validate=True).decode("utf-8")
             LoginRecord.parse(markdown)
         except (AttributeError, KeyError, TypeError, ValueError):
-            raise LoginStoreError("GitHub 回傳的登入檔或版本不符") from None
-        return markdown, sha
+            raise LoginStoreError("GitHub 回傳的登入檔格式不符") from None
+        return markdown, version
 
     def compare_and_set(self, household, version, markdown):
         url = self._url(household)
@@ -205,6 +199,8 @@ class GitHubLoginStore:
         if not self._token:
             raise LoginStoreError("未設定 GitHub 登入庫寫入憑證")
         previous, current_version = self.read(household)
+        if not isinstance(current_version, str) or not current_version:
+            raise LoginStoreError("GitHub 未回傳更新所需的版本欄位")
         if current_version != version:
             return False
         updated = _format_update(previous, markdown)
@@ -217,7 +213,7 @@ class GitHubLoginStore:
             "branch": _BRANCH,
         }
         try:
-            result = self._request(url, payload=payload)
+            self._request(url, payload=payload)
         except HTTPError as error:
             if error.code in (409, 422) and self.read(household)[1] != version:
                 return False
@@ -227,11 +223,7 @@ class GitHubLoginStore:
             if observed == updated:
                 return True
             raise
-        observed, observed_version = self.read(household)
-        try:
-            written_version = result["content"]["sha"]
-        except (KeyError, TypeError):
-            raise LoginStoreError("GitHub 未回傳寫入版本") from None
-        if observed != updated or observed_version != written_version:
+        observed, _ = self.read(household)
+        if observed != updated:
             raise LoginStoreError("GitHub 寫入後讀回不一致")
         return True
