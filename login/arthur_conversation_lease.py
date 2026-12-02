@@ -1,4 +1,4 @@
-"""Arthur's conversation selection, separate from project access control."""
+"""Track Arthur's menu continuation. Private authorization belongs to its provider."""
 
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -40,7 +40,6 @@ class Snapshot:
 
 @dataclass(frozen=True)
 class ClaimPrompt:
-    conversation_id: str
     snapshot: Snapshot
 
     @property
@@ -54,25 +53,20 @@ class ClaimPrompt:
 class Change:
     version: str
     record: LoginRecord
-    conversation_id: str
 
     def verify(self, actual):
         if actual.record != self.record:
             raise ValueError("ARTHUR_GITHUB_READBACK_MISMATCH")
 
 
-def prompt_to_login(conversation_id, snapshot):
-    if not conversation_id:
-        raise PermissionError("ARTHUR_CONVERSATION_SOURCE_UNAVAILABLE")
-    return ClaimPrompt(conversation_id, snapshot)
+def prompt_to_login(snapshot):
+    return ClaimPrompt(snapshot)
 
 
-def prepare_login(prompt, current_conversation_id, current, *, confirmed, now):
-    """Call only for an explicit answer to the host's own current prompt."""
+def prepare_login(prompt, current, *, confirmed, now):
+    """Prepare a GitHub selection change after explicit confirmation in this chat."""
     if confirmed is not True:
         return None
-    if not current_conversation_id or prompt.conversation_id != current_conversation_id:
-        raise PermissionError("ARTHUR_CONVERSATION_MISMATCH")
     if prompt.snapshot != current:
         raise PermissionError("ARTHUR_SELECTION_CHANGED")
     if now.utcoffset() is None:
@@ -80,64 +74,40 @@ def prepare_login(prompt, current_conversation_id, current, *, confirmed, now):
     key = "Arthur" + now.astimezone(_TAIPEI).strftime("%Y%m%d%H%M%S")
     if key <= current.record.key:
         raise ValueError("ARTHUR_LOGIN_NUMBER_NOT_YET_UNIQUE")
-    return Change(current.version, LoginRecord(key, "登入"), current_conversation_id)
+    return Change(current.version, LoginRecord(key, "登入"))
 
 
-def complete_login(change, actual, current_conversation_id):
-    """Return a receipt for the host to attach to the original conversation."""
+def complete_login(change, actual):
+    """Return the visible continuation receipt after GitHub readback."""
     change.verify(actual)
-    if (current_conversation_id != change.conversation_id
-            or not current_conversation_id or actual.record.status != "登入"):
-        raise PermissionError("ARTHUR_CONVERSATION_SOURCE_UNAVAILABLE")
+    if actual.record.status != "登入":
+        raise PermissionError("ARTHUR_CONVERSATION_NO_LONGER_ACTIVE")
     return f"{_HEADER}\n{actual.record.key}"
 
 
 def receipt_number(message):
+    if not isinstance(message, str):
+        raise ValueError("ARTHUR_LOGIN_RECEIPT_FORMAT")
     lines = message.splitlines()
     if len(lines) < 2 or lines[0].rstrip() != _HEADER or not _KEY.fullmatch(lines[1]):
         raise ValueError("ARTHUR_LOGIN_RECEIPT_FORMAT")
     return lines[1]
 
 
-@dataclass(frozen=True)
-class MenuAuthorization:
-    client_id: str
-    user_id: str = "AR"
+def check_continuation(latest_receipt, snapshot):
+    """Check the latest assistant receipt selected by the caller for this work.
 
-    def require_login(self):
-        return self.user_id
-
-
-@dataclass(frozen=True)
-class OriginalLoginReply:
-    """A native login reply whose origin is verified by the conversation host."""
-
-    conversation_id: str
-    text: str
-
-
-def authorize(verified_replies, current_conversation_id, snapshot, *, client_id):
-    """Authorize a new menu work item from the host's ordered original replies."""
-    if not current_conversation_id or verified_replies is None:
-        raise PermissionError("ARTHUR_CONVERSATION_SOURCE_UNAVAILABLE")
-    latest_reply = next(
-        (
-            reply for reply in reversed(verified_replies)
-            if isinstance(reply, OriginalLoginReply)
-            and reply.conversation_id == current_conversation_id
-        ),
-        None,
-    )
-    if latest_reply is None:
+    Success returns no credential or permission to read or write private data.
+    """
+    if latest_receipt is None:
         raise PermissionError("ARTHUR_ORIGINAL_LOGIN_REPLY_MISSING")
-    number = receipt_number(latest_reply.text)
+    number = receipt_number(latest_receipt)
     if snapshot.record.status != "登入":
         raise PermissionError("ARTHUR_CONVERSATION_NO_LONGER_ACTIVE")
     if snapshot.record.key != number:
         raise PermissionError("ARTHUR_LOGIN_RECEIPT_MISMATCH")
-    return MenuAuthorization(client_id)
 
 
-def prepare_logout(verified_replies, current_conversation_id, snapshot, *, client_id):
-    authorize(verified_replies, current_conversation_id, snapshot, client_id=client_id)
-    return Change(snapshot.version, LoginRecord(snapshot.record.key, "登出"), current_conversation_id)
+def prepare_logout(latest_receipt, snapshot):
+    check_continuation(latest_receipt, snapshot)
+    return Change(snapshot.version, LoginRecord(snapshot.record.key, "登出"))
