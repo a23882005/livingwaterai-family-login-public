@@ -3,6 +3,7 @@
 import base64
 import json
 import os
+import re
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode
 from urllib.request import HTTPRedirectHandler, Request, build_opener
@@ -17,7 +18,8 @@ _FILES = {
     "Lilian": "Lilian登入檔.md",
 }
 _REPOSITORY = "a23882005/livingwaterai-family-login-public"
-_CONTENTS = f"https://api.github.com/repos/{_REPOSITORY}/contents/"
+_REPO_API = f"https://api.github.com/repos/{_REPOSITORY}"
+_CONTENTS = f"{_REPO_API}/contents/"
 _BRANCH = "main"
 
 
@@ -60,6 +62,14 @@ def _format_update(previous, markdown):
     return updated + newline if previous.endswith("\n") else updated
 
 
+def _update_message(household, operation_id=None):
+    if operation_id is None:
+        return f"Update {household} login status"
+    if household != "Arthur" or not re.fullmatch(r"[0-9a-f]{32}", operation_id):
+        raise LoginStoreError("登入寫入操作代號不符")
+    return f"Register Arthur login ({operation_id})"
+
+
 class GitHubConnectorLoginFile:
     """Build and verify requests for the trusted GitHub connector.
 
@@ -94,14 +104,17 @@ class GitHubConnectorLoginFile:
             raise LoginStoreError("GitHub 連線工具回傳的登入檔格式不符") from None
         return markdown, version
 
-    def prepare_update(self, result, *, version, markdown):
+    def prepare_update(self, result, *, version, markdown, operation_id=None):
         previous, current_version = self.read_result(result)
         if not isinstance(current_version, str) or not current_version:
             raise LoginStoreError("GitHub 未回傳更新所需的版本欄位")
         if version != current_version:
             return None
-        if not LoginRecord.parse(markdown).matches_household(self._household):
+        record = LoginRecord.parse(markdown)
+        if not record.matches_household(self._household):
             raise LoginStoreError("登入檔 Key 戶別不符")
+        if operation_id is not None and (record.status != "登入" or not record.key.startswith("Arthur")):
+            raise LoginStoreError("操作代號只用於 Arthur 新登入登記")
         updated = _format_update(previous, markdown)
         return {
             "link_id": self._link_id,
@@ -110,7 +123,7 @@ class GitHubConnectorLoginFile:
             "branch": _BRANCH,
             "content": updated,
             "sha": version,
-            "message": f"Update {self._household} login status",
+            "message": _update_message(self._household, operation_id),
         }
 
     def check_request(self, result, *, verifier, now=None):
@@ -195,8 +208,49 @@ class GitHubLoginStore:
             raise LoginStoreError("GitHub 回傳的登入檔格式不符") from None
         return markdown, version
 
+    def _replace_file(self, household, version, markdown, message):
+        if not self._token:
+            raise LoginStoreError("未設定 GitHub 登入庫寫入憑證")
+        if not isinstance(version, str) or not version:
+            raise LoginStoreError("GitHub 未回傳更新所需的版本欄位")
+        payload = {
+            "message": message,
+            "content": base64.b64encode(markdown.encode("utf-8")).decode("ascii"),
+            "sha": version,
+            "branch": _BRANCH,
+        }
+        try:
+            self._request(self._url(household), payload=payload)
+        except HTTPError as error:
+            if error.code in (409, 422) and self.read(household)[1] != version:
+                return False
+            raise
+        return True
+
+    def write_observed(self, household, *, previous, version, markdown, operation_id=None):
+        """Update Arthur's record using the file version already read by the caller."""
+        record = LoginRecord.parse(markdown)
+        if household != "Arthur" or not record.key.startswith("Arthur"):
+            raise LoginStoreError("登入檔 Key 戶別不符")
+        if (operation_id is not None) != (record.status == "登入"):
+            raise LoginStoreError("操作代號只用於 Arthur 新登入登記")
+        updated = _format_update(previous, markdown)
+        try:
+            return self._replace_file(household, version, updated, _update_message(household, operation_id))
+        except HTTPError as error:
+            raise LoginStoreError(f"GitHub 寫入登入檔失敗（HTTP {error.code}）") from None
+
+    def latest_registration_is(self, household, operation_id):
+        """Match this attempt to the latest main-branch commit for the login file."""
+        message = _update_message(household, operation_id)
+        query = urlencode({"sha": _BRANCH, "path": _file_path(household), "per_page": 1})
+        try:
+            commits = self._request(f"{_REPO_API}/commits?{query}")
+            return bool(commits) and commits[0]["commit"]["message"] == message
+        except (HTTPError, KeyError, TypeError, IndexError, ValueError):
+            raise LoginStoreError("GitHub 未確認登入檔最近的寫入") from None
+
     def compare_and_set(self, household, version, markdown):
-        url = self._url(household)
         requested = LoginRecord.parse(markdown)
         if not requested.matches_household(household):
             raise LoginStoreError("登入檔 Key 戶別不符")
@@ -210,17 +264,10 @@ class GitHubLoginStore:
         updated = _format_update(previous, markdown)
         if updated == previous:
             return True
-        payload = {
-            "message": f"Update {household} login status",
-            "content": base64.b64encode(updated.encode("utf-8")).decode("ascii"),
-            "sha": version,
-            "branch": _BRANCH,
-        }
         try:
-            self._request(url, payload=payload)
-        except HTTPError as error:
-            if error.code in (409, 422) and self.read(household)[1] != version:
+            if not self._replace_file(household, version, updated, _update_message(household)):
                 return False
+        except HTTPError as error:
             raise LoginStoreError(f"GitHub 寫入登入檔失敗（HTTP {error.code}）") from None
         except LoginStoreError:
             # An identical same-second Arthur login might belong to a competing

@@ -6,7 +6,6 @@ import unittest
 from unittest.mock import patch
 
 from test_arthur_login import Pilot
-from arthur_login import SPACE_FILENAME
 from menu_work import MenuWork
 
 
@@ -39,21 +38,18 @@ class WorkTest(unittest.TestCase):
             logout=lambda: self.flow.logout(),
         )
 
-    def run_counted_step(self, github, space, expected, operation):
-        before = github.call_count, space.call_count, self.pilot.verified
+    def run_counted_step(self, github, expected, operation):
+        before = github.call_count, self.pilot.verified
         result = operation()
-        after = github.call_count, space.call_count, self.pilot.verified
+        after = github.call_count, self.pilot.verified
         self.assertEqual(tuple(current - earlier for current, earlier in zip(after, before)), expected)
         return result
 
-    def test_all_14_items_read_each_login_store_once_only_on_entry(self):
-        with (
-            patch.object(self.pilot.github, "read", wraps=self.pilot.github.read) as gh,
-            patch.object(self.pilot.space, "read", wraps=self.pilot.space.read) as space,
-        ):
+    def test_all_14_items_read_github_once_only_on_entry(self):
+        with patch.object(self.pilot.github, "read", wraps=self.pilot.github.read) as gh:
             for number in range(1, 15):
                 with self.subTest(menu=f"{number:02}"):
-                    selected = self.run_counted_step(gh, space, (1, 1, 0), lambda: self.work.start(f"{number:02}"))
+                    selected = self.run_counted_step(gh, (1, 0), lambda: self.work.start(f"{number:02}"))
                     self.assertEqual(selected, ("AR", number, None))
 
     def test_03_06_12_substeps_and_closure_make_no_login_queries(self):
@@ -62,26 +58,43 @@ class WorkTest(unittest.TestCase):
             6: ("填券商", "補金額", "上傳截圖", "確認儲存"),
             12: ("回答健檢題", "查看建議", "重算比例", "看預覽", "先不儲存"),
         }
-        with (
-            patch.object(self.pilot.github, "read", wraps=self.pilot.github.read) as gh,
-            patch.object(self.pilot.space, "read", wraps=self.pilot.space.read) as space,
-        ):
+        with patch.object(self.pilot.github, "read", wraps=self.pilot.github.read) as gh:
             for menu, steps in steps_by_menu.items():
                 with self.subTest(menu=menu, step="開工"):
-                    self.run_counted_step(gh, space, (1, 1, 0), lambda: self.work.start(menu))
+                    self.run_counted_step(gh, (1, 0), lambda: self.work.start(menu))
                 for step in steps:
                     with self.subTest(menu=menu, step=step):
                         payload = {"step": step}
                         result = self.run_counted_step(
-                            gh, space, (0, 0, 0), lambda: self.work.advance(menu, payload=payload)
+                            gh, (0, 0), lambda: self.work.advance(menu, payload=payload)
                         )
                         self.assertEqual(result, ("AR", menu, payload))
                 with self.subTest(menu=menu, step="結束"):
-                    self.run_counted_step(gh, space, (0, 0, 0), self.work.finish)
+                    self.run_counted_step(gh, (0, 0), self.work.finish)
                     with self.assertRaisesRegex(PermissionError, "NEEDS_ENTRY_CHECK"):
                         self.work.advance(menu)
                 with self.subTest(menu=menu, step="重開同一選單"):
-                    self.run_counted_step(gh, space, (1, 1, 0), lambda: self.work.start(menu))
+                    self.run_counted_step(gh, (1, 0), lambda: self.work.start(menu))
+
+    def test_waiting_item_opens_with_just_confirmed_login_without_github_read(self):
+        self.context = "waiting"
+        self.flow = self.pilot.flow(self.context)
+        self.work = self.make_work()
+        payload = {"review_id": "preserved"}
+        with self.assertRaisesRegex(PermissionError, "ORIGINAL_CONVERSATION_RECEIPT_UNAVAILABLE"):
+            self.work.start(12, payload=payload)
+        pending = self.work.pending_selection
+        self.assertEqual((pending.conversation_id, pending.number, pending.payload), (self.context, 12, payload))
+        self.pilot.now += timedelta(seconds=1)
+        _, _, confirmed = self.pilot.login(self.context)
+        cold = self.make_work()
+        with patch.object(self.pilot.github, "read", side_effect=AssertionError("unexpected GitHub read")):
+            self.context = "fork"
+            with self.assertRaisesRegex(PermissionError, "CONTEXT_UNAVAILABLE"):
+                cold.continue_after_login(confirmed, pending=pending)
+            self.context = "waiting"
+            self.assertEqual(cold.continue_after_login(confirmed, pending=pending), ("AR", 12, payload))
+            self.assertEqual(cold.advance(12), ("AR", 12, None))
 
     def test_new_work_rechecks_and_ends_previous_local_authorization(self):
         self.work.start(12)
@@ -96,25 +109,19 @@ class WorkTest(unittest.TestCase):
     def test_cold_work_recovery_checks_once_when_opening_again(self):
         self.work.start(12)
         cold = self.make_work()
-        with (
-            patch.object(self.pilot.github, "read", wraps=self.pilot.github.read) as gh,
-            patch.object(self.pilot.space, "read", wraps=self.pilot.space.read) as space,
-        ):
+        with patch.object(self.pilot.github, "read", wraps=self.pilot.github.read) as gh:
             with self.assertRaisesRegex(PermissionError, "NEEDS_ENTRY_CHECK"):
                 cold.advance(12)
-            self.assertEqual((gh.call_count, space.call_count), (0, 0))
+            self.assertEqual(gh.call_count, 0)
             self.assertEqual(cold.start(12, payload={"review_id": "preserved"}), ("AR", 12, {"review_id": "preserved"}))
-            self.assertEqual((gh.call_count, space.call_count), (1, 1))
+            self.assertEqual(gh.call_count, 1)
             self.assertEqual(cold.advance(12), ("AR", 12, None))
-            self.assertEqual((gh.call_count, space.call_count), (1, 1))
+            self.assertEqual(gh.call_count, 1)
         self.assertEqual(self.pilot.verified, 1)
 
     def test_context_change_and_deadline_block_locally(self):
         self.work.start(12)
-        with (
-            patch.object(self.pilot.github, "read", side_effect=AssertionError("unexpected GitHub read")),
-            patch.object(self.pilot.space, "read", side_effect=AssertionError("unexpected Space read")),
-        ):
+        with patch.object(self.pilot.github, "read", side_effect=AssertionError("unexpected GitHub read")):
             self.context = "fork"
             with self.assertRaisesRegex(PermissionError, "CONTEXT_UNAVAILABLE"):
                 self.work.advance(12)
@@ -135,8 +142,7 @@ class WorkTest(unittest.TestCase):
             self.work.advance(12)
         with self.assertRaisesRegex(PermissionError, "GITHUB_REGISTRATION_CHANGED"):
             self.work.start(12)
-        self.assertEqual(self.pilot.github.read()[0], other.markdown)
-        self.assertEqual(self.pilot.space.read()[0], other.markdown)
+        self.assertEqual(self.pilot.github.read()[0], other.record.render())
 
     def test_15_closes_work_and_updates_prefixed_arthur_record(self):
         self.work.start(12)
@@ -146,10 +152,8 @@ class WorkTest(unittest.TestCase):
         self.assertEqual(self.work.logout().status, "登出")
         with self.assertRaises(PermissionError):
             old.require_login()
-        self.assertEqual(SPACE_FILENAME, "Arthur登入檔對話驗證檔.md")
-        closed = self.registration.markdown.replace("Status 登入", "Status 登出")
+        closed = self.registration.record.render().replace("Status 登入", "Status 登出")
         self.assertEqual(self.pilot.github.read()[0], closed)
-        self.assertEqual(self.pilot.space.read()[0], closed)
         self.assertEqual(self.pilot.verified, 1)
 
 

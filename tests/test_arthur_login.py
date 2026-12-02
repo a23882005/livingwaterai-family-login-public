@@ -1,5 +1,7 @@
-"""Arthur pilot contracts with synthetic stores and a synthetic trusted host."""
-from dataclasses import asdict
+"""Arthur login contracts with an isolated GitHub and conversation host."""
+
+import base64
+from dataclasses import asdict, replace
 from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
@@ -9,42 +11,59 @@ import sys
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
+from urllib.parse import parse_qs, urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "login"))
 
-from arthur_login import ArthurLogin, RegisteredLogin, VerifiedLoginReceipt, VerifiedLoginReply
+from arthur_login import ArthurLogin, PreparedLogin, VerifiedLoginReceipt, VerifiedLoginReply
 from family_login_check import LoginRecord
-from family_login_store import GitHubConnectorLoginFile, LoginStoreError
+from family_login_store import GitHubConnectorLoginFile, GitHubLoginStore, LoginStoreError
 
 START = datetime(2026, 12, 2, 4, 52, 1, tzinfo=timezone.utc)
 EMPTY = "Key \n起始時間 \n結束時間 \nStatus 未啟用\n"
+HEADER = "登入成功｜本次登入編號："
 
 
-class TestFile:
-    def __init__(self, path, default):
+class TestGitHub:
+    def __init__(self, path):
         self.path = path
-        self.default = default
-        self.interrupt = False
+        self.interrupt = None
 
-    def read(self, household=None):
-        if household is not None and household != "Arthur":
-            raise AssertionError("wrong household")
+    def _data(self):
         if not self.path.exists():
-            return self.default, "0"
-        data = json.loads(self.path.read_text())
-        return data["text"], data["version"]
+            return {"text": EMPTY, "version": "0", "operation_id": None}
+        return json.loads(self.path.read_text())
 
-    def replace(self, version, markdown):
-        if self.interrupt:
-            raise OSError("synthetic interruption")
-        if self.read()[1] != version:
+    def read(self, household="Arthur"):
+        if household != "Arthur":
+            raise AssertionError("wrong household")
+        state = self._data()
+        return state["text"], state["version"]
+
+    def _replace(self, household, version, markdown, operation_id=None):
+        if household != "Arthur":
+            raise AssertionError("wrong household")
+        if self._data()["version"] != version:
             return False
-        self.path.write_text(json.dumps({"text": markdown, "version": str(int(version) + 1)}))
+        if self.interrupt == "before":
+            raise LoginStoreError("interruption before commit")
+        self.path.write_text(json.dumps({
+            "text": markdown, "version": str(int(version) + 1), "operation_id": operation_id,
+        }))
+        if self.interrupt == "after":
+            raise LoginStoreError("interruption after commit")
         return True
 
+    def write_observed(self, household, *, previous, version, markdown, operation_id=None):
+        return self._replace(household, version, markdown, operation_id)
+
+    def latest_registration_is(self, household, operation_id):
+        if household != "Arthur":
+            raise AssertionError("wrong household")
+        return self._data()["operation_id"] == operation_id
+
     def compare_and_set(self, household, version, markdown):
-        assert household == "Arthur"
-        return self.replace(version, markdown)
+        return self._replace(household, version, markdown)
 
 
 def encode_receipt(receipt):
@@ -52,9 +71,8 @@ def encode_receipt(receipt):
 
 
 def decode_receipt(data):
-    return VerifiedLoginReceipt(
-        data["conversation_id"], data["key"], data["client_id"], datetime.fromisoformat(data["expires_at"])
-    )
+    return VerifiedLoginReceipt(data["conversation_id"], data["key"], data["client_id"],
+                                datetime.fromisoformat(data["expires_at"]))
 
 
 class TestConversation:
@@ -62,38 +80,36 @@ class TestConversation:
         self.folder = folder
         self.conversation_id = conversation_id
         self.inherited = inherited
-        self.pasted_text = ""
 
     def current_conversation_id(self):
         return self.conversation_id
 
-    def record_pending_sync(self, registered):
+    def record_pending_login(self, pending):
         path = self.folder / (self.conversation_id + "-pending.json")
-        path.write_text(json.dumps({
-            "receipt": encode_receipt(registered.receipt),
-            "markdown": registered.markdown,
-        }))
+        path.write_text(json.dumps({"receipt": encode_receipt(pending.receipt),
+                                    "record": pending.record.render(), "operation_id": pending.operation_id}))
 
-    def read_pending_sync(self):
+    def read_pending_login(self):
         path = self.folder / (self.conversation_id + "-pending.json")
         if not path.exists():
             return None
         data = json.loads(path.read_text())
-        return RegisteredLogin(decode_receipt(data["receipt"]), data["markdown"])
+        return PreparedLogin(decode_receipt(data["receipt"]), LoginRecord.parse(data["record"]), data["operation_id"])
+
+    def _read_replies(self, conversation_id):
+        path = self.folder / (conversation_id + "-replies.json")
+        return json.loads(path.read_text()) if path.exists() else []
 
     def record_verified_login(self, reply):
-        path = self.folder / (self.conversation_id + "-receipt.json")
-        path.write_text(json.dumps({
-            "receipt": encode_receipt(reply.receipt),
-            "message": reply.message,
-        }))
+        path = self.folder / (self.conversation_id + "-replies.json")
+        replies = self._read_replies(self.conversation_id)
+        item = {"receipt": encode_receipt(reply.receipt), "message": reply.message}
+        if not replies or replies[0] != item:
+            path.write_text(json.dumps([item, *replies]))
 
-    def read_verified_login(self):
-        path = self.folder / ((self.inherited or self.conversation_id) + "-receipt.json")
-        if not path.exists():
-            return None
-        data = json.loads(path.read_text())
-        return VerifiedLoginReply(decode_receipt(data["receipt"]), data["message"])
+    def verified_replies_newest_first(self):
+        for data in self._read_replies(self.inherited or self.conversation_id):
+            yield VerifiedLoginReply(decode_receipt(data["receipt"]), data["message"])
 
 
 class Pilot:
@@ -101,8 +117,7 @@ class Pilot:
         self.root = path
         self.now = START
         self.verified = 0
-        self.github = TestFile(path / "synthetic-github.json", EMPTY)
-        self.space = TestFile(path / "synthetic-space.json", None)
+        self.github = TestGitHub(path / "synthetic-github.json")
 
     def verify(self, password):
         self.verified += 1
@@ -117,22 +132,15 @@ class Pilot:
         path.write_bytes(markdown.encode("utf-8"))
         return path.read_bytes().decode("utf-8")
 
-    def flow(self, chat_id="original", inherited=None, with_space=True):
-        return ArthurLogin(
-            client_id="fixture-client",
-            verify_password=self.verify,
-            github=self.github,
-            space=self.space if with_space else None,
-            conversation=TestConversation(self.root, chat_id, inherited),
-            save_workspace_copy=self.copy,
-            clock=lambda: self.now,
-        )
+    def flow(self, chat_id="original", inherited=None):
+        return ArthurLogin(client_id="fixture-client", verify_password=self.verify, github=self.github,
+                           conversation=TestConversation(self.root, chat_id, inherited),
+                           save_workspace_copy=self.copy, clock=lambda: self.now)
 
     def login(self, chat_id="original"):
         flow = self.flow(chat_id)
-        pending = flow.prepare_login("fixture-only")
-        registered = flow.register_login(pending)
-        return flow, registered, flow.finish_login(registered)
+        prepared = flow.prepare_login("fixture-only")
+        return flow, prepared, flow.retry_login()
 
 
 class ArthurLoginTest(unittest.TestCase):
@@ -142,192 +150,237 @@ class ArthurLoginTest(unittest.TestCase):
         self.root = Path(self.tmp.name)
         self.pilot = Pilot(self.root)
 
-    def test_password_is_checked_once_and_three_copies_agree(self):
+    def test_wrong_password_creates_no_pending_record_and_performs_no_github_reads(self):
         flow = self.pilot.flow()
-        with self.assertRaises(PermissionError):
-            flow.prepare_login("incorrect")
+        with patch.object(self.pilot.github, "read", side_effect=AssertionError("unexpected GitHub read")):
+            with self.assertRaises(PermissionError):
+                flow.prepare_login("incorrect")
+        self.assertIsNone(flow.conversation.read_pending_login())
         self.assertEqual(self.pilot.github.read()[0], EMPTY)
-        self.assertIsNone(self.pilot.space.read()[0])
-        _, registered, result = self.pilot.login()
-        self.assertEqual(self.pilot.verified, 2)
-        self.assertEqual(result.message.split("\n\n"), [
-            "🌿 Arthur，登入成功！",
-            "已完成本人驗密、24 小時登記及登入證明讀回確認。 ✅",
-            "本次登入編號：Arthur20261202125201",
-            "有效至 **2026 年 12 月 3 日 12:52:01（台灣時間）**。",
-            "☰ **Menu**：輸入「Menu」展開功能選單。",
-            "💡 **操作小幫手**：輸入「操作小幫手」查看使用指南。",
-        ])
-        self.assertEqual(registered.receipt.expires_at, START + timedelta(hours=24))
-        self.assertEqual(self.pilot.github.read()[0], registered.markdown)
-        self.assertEqual(self.pilot.space.read()[0], registered.markdown)
-        self.assertEqual((self.root / "workspace" / "AR.github-login.md").read_text(), registered.markdown)
-        self.assertEqual(flow.conversation.read_verified_login(), VerifiedLoginReply(registered.receipt, result.message))
+
+    def test_verify_once_and_render_exactly_two_lines_after_readback(self):
+        flow, pending, result = self.pilot.login()
+        self.assertEqual(self.pilot.verified, 1)
+        self.assertEqual(result.message.splitlines(), [HEADER, "Arthur20261202125201"])
+        self.assertEqual(result.auth.expires_at, START + timedelta(hours=24))
+        self.assertEqual(self.pilot.github.read(), (pending.record.render(), "1"))
+        self.assertEqual((self.root / "workspace" / "AR.github-login.md").read_text(), pending.record.render())
+        self.assertEqual(next(flow.conversation.verified_replies_newest_first()),
+                         VerifiedLoginReply(pending.receipt, result.message))
 
     def test_fresh_python_process_resumes_original_and_preserves_expiry(self):
-        _, registered, _ = self.pilot.login()
+        _, pending, _ = self.pilot.login()
         shutil.rmtree(self.root / "workspace")
-        run = subprocess.run(
-            [sys.executable, __file__, "--fresh", str(self.root)],
-            check=True, capture_output=True, text=True
-        )
-        output = json.loads(run.stdout)
-        self.assertEqual(output, {
-            "status": "MENU12_AUTHORIZED", "account": "AR",
-            "expires_at": registered.receipt.expires_at.isoformat(), "password_calls": 0,
+        run = subprocess.run([sys.executable, __file__, "--fresh", str(self.root)],
+                             check=True, capture_output=True, text=True)
+        self.assertEqual(json.loads(run.stdout), {
+            "status": "MENU12_AUTHORIZED", "account": "AR", "key": pending.record.key,
+            "expires_at": pending.receipt.expires_at.isoformat(), "github_reads": 1, "password_calls": 0,
         })
         self.assertFalse((self.root / "workspace").exists())
 
     def test_new_chat_supersedes_old_and_old_logout_cannot_change_new(self):
         old, _, _ = self.pilot.login()
         self.pilot.now += timedelta(seconds=1)
-        new, reg_new, result = self.pilot.login("new")
+        new, second, result = self.pilot.login("new")
         self.assertEqual(result.status, "LOGIN_CONFIRMED")
         self.assertEqual(old.resume().status, "GITHUB_REGISTRATION_CHANGED")
         self.assertEqual(old.logout().status, "GITHUB_REGISTRATION_CHANGED")
         self.assertEqual(new.resume().status, "MENU12_AUTHORIZED")
-        self.assertEqual(self.pilot.github.read()[0], reg_new.markdown)
-        self.assertEqual(self.pilot.space.read()[0], reg_new.markdown)
+        self.assertEqual(self.pilot.github.read(), (second.record.render(), "2"))
 
-    def test_same_second_registrations_have_one_winner(self):
+    def test_logout_cannot_update_a_login_replaced_after_it_read_github(self):
+        old, _, _ = self.pilot.login()
+        self.pilot.now += timedelta(seconds=1)
+        new = self.pilot.flow("new")
+        latest = new.prepare_login("fixture-only")
+        write = self.pilot.github.write_observed
+
+        def race(household, *, previous, version, markdown, operation_id=None):
+            if operation_id is None:
+                self.assertEqual(new.retry_login().status, "LOGIN_CONFIRMED")
+            return write(household, previous=previous, version=version, markdown=markdown,
+                         operation_id=operation_id)
+
+        with patch.object(self.pilot.github, "write_observed", side_effect=race):
+            self.assertEqual(old.logout().status, "GITHUB_REGISTRATION_CHANGED")
+        self.assertEqual(self.pilot.github.read(), (latest.record.render(), "2"))
+
+    def test_same_second_cannot_claim_another_attempts_github_write(self):
         first = self.pilot.flow()
         second = self.pilot.flow("second")
-        first_attempt = first.prepare_login("fixture-only")
-        second_attempt = second.prepare_login("fixture-only")
-        reg = first.register_login(first_attempt)
-        with self.assertRaisesRegex(RuntimeError, "REGISTRATION_CONFLICT"):
-            second.register_login(second_attempt)
-        with self.assertRaisesRegex(RuntimeError, "ALREADY_USED"):
-            second.prepare_login("fixture-only")
-        self.assertIsNone(second.conversation.read_verified_login())
-        self.assertEqual(first.finish_login(reg).status, "LOGIN_CONFIRMED")
+        one = first.prepare_login("fixture-only")
+        two = second.prepare_login("fixture-only")
+        self.assertEqual(one.record.key, two.record.key)
+        self.assertNotEqual(one.operation_id, two.operation_id)
+        self.pilot.github.interrupt = "after"
+        self.assertEqual(first.retry_login().status, "GITHUB_REGISTRATION_PENDING")
+        self.pilot.github.interrupt = None
+        self.assertEqual(second.retry_login().status, "GITHUB_REGISTRATION_CHANGED")
+        self.assertEqual(list(second.conversation.verified_replies_newest_first()), [])
+        self.assertEqual(first.retry_login().status, "LOGIN_CONFIRMED")
+        self.assertEqual(self.pilot.github.read()[1], "1")
 
-    def test_paste_quote_and_inherited_assistant_receipt_do_not_authorize(self):
-        _, reg, result = self.pilot.login()
-        pasted = self.pilot.flow("pasted")
-        pasted.conversation.pasted_text = reg.receipt.key
-        quoted = self.pilot.flow("quoted")
-        quoted.conversation.pasted_text = "\n".join("> " + line for line in result.message.splitlines())
-        fork = self.pilot.flow("fork", inherited="original")
-        for flow in (pasted, quoted, fork):
-            with self.subTest(conversation=flow.conversation.conversation_id):
+    def test_paste_quote_and_inherited_reply_do_not_authorize_or_logout(self):
+        _, pending, result = self.pilot.login()
+        text = "\n".join("> " + line for line in result.message.splitlines())
+        for label, item in {
+            "pasted key": pending.receipt.key, "quoted reply": text,
+            "pasted full reply": result.message,
+            "branch": VerifiedLoginReply(pending.receipt, result.message),
+        }.items():
+            flow = self.pilot.flow(label)
+            with (self.subTest(label=label),
+                  patch.object(flow.conversation, "verified_replies_newest_first", side_effect=lambda: iter([item])),
+                  patch.object(self.pilot.github, "read", side_effect=AssertionError("unexpected GitHub read"))):
                 self.assertEqual(flow.resume().status, "ORIGINAL_CONVERSATION_RECEIPT_UNAVAILABLE")
                 self.assertEqual(flow.logout().status, "ORIGINAL_CONVERSATION_RECEIPT_UNAVAILABLE")
 
-    def test_visible_number_must_be_unique_and_match_verified_reply_key(self):
-        flow, reg, result = self.pilot.login()
-        label = "本次登入編號："
-        visible_line = label + reg.receipt.key
-        cases = {
-            "full text without provenance": result.message,
-            "changed number": VerifiedLoginReply(reg.receipt, result.message.replace(
-                visible_line, label + "Arthur20261202125202")),
-            "missing line": VerifiedLoginReply(reg.receipt, result.message.replace(visible_line, "")),
-            "ambiguous duplicate": VerifiedLoginReply(reg.receipt, result.message + "\n\n" + visible_line),
-        }
-        for name, reply in cases.items():
-            with (
-                self.subTest(name=name),
-                patch.object(flow.conversation, "read_verified_login", return_value=reply),
-                patch.object(self.pilot.github, "read", side_effect=AssertionError("unexpected GitHub read")),
-                patch.object(self.pilot.space, "read", side_effect=AssertionError("unexpected Space read")),
-            ):
-                outcome = flow.authorize_work()
-                self.assertEqual(outcome.status, "ORIGINAL_CONVERSATION_RECEIPT_UNAVAILABLE")
-                self.assertIsNone(outcome.auth)
+    def test_visible_number_must_be_the_only_second_line_and_match_its_receipt(self):
+        flow, pending, result = self.pilot.login()
+        for message in (f"{HEADER} {pending.record.key}", HEADER, result.message + "\n" + pending.record.key,
+                        f"{HEADER}\nArthur20261202125202", result.message.replace("：", ":")):
+            item = VerifiedLoginReply(pending.receipt, message)
+            with (self.subTest(message=message),
+                  patch.object(flow.conversation, "verified_replies_newest_first", return_value=iter([item])),
+                  patch.object(self.pilot.github, "read", side_effect=AssertionError("unexpected GitHub read"))):
+                self.assertEqual(flow.authorize_work().status, "ORIGINAL_CONVERSATION_RECEIPT_UNAVAILABLE")
 
-    def test_space_copy_can_resume_same_operation_in_a_fresh_flow(self):
-        flow = self.pilot.flow()
-        reg = flow.register_login(flow.prepare_login("fixture-only"))
-        self.pilot.space.interrupt = True
-        interrupted = flow.finish_login(reg)
-        self.assertEqual(interrupted.status, "SPACE_COPY_PENDING")
-        self.assertIsNone(interrupted.message)
-        self.assertIsNone(flow.conversation.read_verified_login())
-        self.assertEqual(self.pilot.github.read(), (reg.markdown, "1"))
-        self.pilot.space.interrupt = False
-        next_flow = Pilot(self.root).flow()
-        result = next_flow.retry_sync()
-        self.assertEqual(result.status, "LOGIN_CONFIRMED")
-        self.assertEqual(next_flow.conversation.read_verified_login(), VerifiedLoginReply(reg.receipt, result.message))
-        self.assertEqual(self.pilot.github.read(), (reg.markdown, "1"))
-        self.assertEqual(self.pilot.space.read()[0], reg.markdown)
-        self.assertEqual(self.pilot.verified, 1)
+    def test_latest_verified_reply_is_the_only_candidate_even_if_older_key_would_work(self):
+        flow, old, _ = self.pilot.login()
+        self.pilot.now += timedelta(minutes=1)
+        _, newest, second = self.pilot.login()
+        ordered = list(flow.conversation.verified_replies_newest_first())
+        self.assertEqual([reply.receipt for reply in ordered], [newest.receipt, old.receipt])
+        self.assertEqual(flow.resume().status, "MENU12_AUTHORIZED")
 
-    def test_stale_pending_copy_does_not_overwrite_new_space(self):
+        def only_latest():
+            yield second.message  # A later pasted message has no verified origin.
+            yield VerifiedLoginReply(newest.receipt, second.message)
+            raise AssertionError("must not inspect an older login reply")
+
+        for label, markdown, now, expected, reads in (
+            ("changed", old.record.render(), self.pilot.now, "GITHUB_REGISTRATION_CHANGED", 1),
+            ("closed", replace(newest.record, status="登出").render(), self.pilot.now, "LOGIN_INACTIVE", 1),
+            ("expired", newest.record.render(), newest.receipt.expires_at, "逾時", 2),
+        ):
+            self.pilot.now = now
+            with (self.subTest(label=label),
+                  patch.object(flow.conversation, "verified_replies_newest_first", side_effect=only_latest),
+                  patch.object(self.pilot.github, "read", side_effect=[(markdown, "2"),
+                      (replace(newest.record, status="逾時").render(), "3")]) as read,
+                  patch.object(self.pilot.github, "write_observed", return_value=True)):
+                self.assertEqual(flow.authorize_work().status, expected)
+                self.assertEqual(read.call_count, reads)
+
+    def test_interrupted_write_resumes_same_attempt_before_and_after_commit(self):
+        for stage, version in (("before", "0"), ("after", "1")):
+            with self.subTest(stage=stage):
+                folder = self.root / stage
+                folder.mkdir()
+                pilot = Pilot(folder)
+                flow = pilot.flow()
+                pending = flow.prepare_login("fixture-only")
+                pilot.github.interrupt = stage
+                result = flow.retry_login()
+                self.assertEqual(result.status, "GITHUB_REGISTRATION_PENDING")
+                self.assertIsNone(result.message)
+                self.assertEqual(list(flow.conversation.verified_replies_newest_first()), [])
+                self.assertEqual(pilot.github.read()[1], version)
+                next_pilot = Pilot(folder)
+                next_pilot.now += timedelta(minutes=5)
+                next_flow = next_pilot.flow()
+                self.assertEqual(next_flow.conversation.read_pending_login(), pending)
+                result = next_flow.retry_login()
+                self.assertEqual(result.status, "LOGIN_CONFIRMED")
+                self.assertEqual(result.message.splitlines()[1], pending.record.key)
+                self.assertEqual(result.auth.expires_at, pending.receipt.expires_at)
+                self.assertEqual(next_pilot.github.read(), (pending.record.render(), "1"))
+                self.assertEqual((pilot.verified, next_pilot.verified), (1, 0))
+
+    def test_workspace_interruption_retries_existing_write_with_no_new_expiry(self):
         flow = self.pilot.flow()
-        reg = flow.register_login(flow.prepare_login("fixture-only"))
+        pending = flow.prepare_login("fixture-only")
+        with patch.object(flow, "save_workspace_copy", side_effect=OSError("workspace unavailable")):
+            self.assertEqual(flow.retry_login().status, "WORKSPACE_COPY_PENDING")
+        self.assertEqual(flow.retry_login().status, "LOGIN_CONFIRMED")
+        self.assertEqual(self.pilot.github.read(), (pending.record.render(), "1"))
+
+    def test_stale_pending_login_leaves_newer_registration_intact(self):
+        flow = self.pilot.flow()
+        flow.prepare_login("fixture-only")
         self.pilot.now += timedelta(seconds=1)
         _, newer, _ = self.pilot.login("new")
-        self.assertEqual(flow.finish_login(reg).status, "GITHUB_REGISTRATION_CHANGED")
-        self.assertEqual(self.pilot.space.read()[0], newer.markdown)
+        self.assertEqual(flow.retry_login().status, "GITHUB_REGISTRATION_CHANGED")
+        self.assertEqual(self.pilot.github.read(), (newer.record.render(), "1"))
 
-    def test_mismatched_copies_stop_without_menu_authorization(self):
-        flow, reg, _ = self.pilot.login()
-        self.pilot.space.replace("1", reg.markdown.replace("\n", "\r\n"))
-        result = flow.resume()
-        self.assertEqual(result.status, "SPACE_COPY_MISMATCH")
-        self.assertIsNone(result.auth)
-
-    def test_expires_at_original_second_and_synchronizes(self):
-        flow, reg, _ = self.pilot.login()
-        self.pilot.now = reg.receipt.expires_at - timedelta(seconds=1)
+    def test_expires_at_original_second(self):
+        flow, pending, _ = self.pilot.login()
+        self.pilot.now = pending.receipt.expires_at - timedelta(seconds=1)
         self.assertEqual(flow.resume().status, "MENU12_AUTHORIZED")
-        self.pilot.now = reg.receipt.expires_at
+        self.pilot.now = pending.receipt.expires_at
         self.assertEqual(flow.resume().status, "逾時")
-        self.assertEqual(self.pilot.github.read()[0], reg.markdown.replace("Status 登入", "Status 逾時"))
-        self.assertEqual(self.pilot.space.read()[0], self.pilot.github.read()[0])
+        self.assertEqual(self.pilot.github.read(), (replace(pending.record, status="逾時").render(), "2"))
 
-    def test_logout_sync_retry_uses_same_key_and_no_extra_github_write(self):
-        flow, reg, _ = self.pilot.login()
-        self.pilot.space.interrupt = True
-        self.assertEqual(flow.logout().status, "SPACE_COPY_PENDING")
-        closed = reg.markdown.replace("Status 登入", "Status 登出")
-        self.assertEqual(self.pilot.github.read(), (closed, "2"))
-        self.pilot.space.interrupt = False
+    def test_logout_interrupted_after_write_reads_back_same_closed_record(self):
+        flow, pending, _ = self.pilot.login()
+        self.pilot.github.interrupt = "after"
+        self.assertEqual(flow.logout().status, "GITHUB_LOGIN_CHECK_PENDING")
+        self.pilot.github.interrupt = None
         self.assertEqual(flow.logout().status, "登出")
-        self.assertEqual(self.pilot.github.read(), (closed, "2"))
-        self.assertEqual(self.pilot.space.read()[0], closed)
+        self.assertEqual(self.pilot.github.read(), (replace(pending.record, status="登出").render(), "2"))
         self.assertEqual(flow.resume().status, "LOGIN_INACTIVE")
+        self.assertEqual(flow.retry_login().status, "GITHUB_REGISTRATION_CHANGED")
 
-    def test_expiry_sync_can_be_retried_by_the_original_menu_request(self):
-        flow, reg, _ = self.pilot.login()
-        self.pilot.now = reg.receipt.expires_at
-        self.pilot.space.interrupt = True
-        self.assertEqual(flow.resume().status, "SPACE_COPY_PENDING")
-        self.pilot.space.interrupt = False
-        retry = flow.resume()
-        self.assertEqual(retry.status, "LOGIN_INACTIVE")
-        self.assertIsNone(retry.auth)
-        self.assertEqual(self.pilot.github.read()[1], "2")
-        self.assertEqual(self.pilot.space.read()[0], self.pilot.github.read()[0])
-
-    def test_missing_space_stops_before_password_or_write(self):
-        with self.assertRaisesRegex(RuntimeError, "DESTINATION_OR_CONTEXT_UNVERIFIED"):
-            self.pilot.flow(with_space=False).prepare_login("fixture-only")
+    def test_fails_before_password_and_write_without_trusted_conversation(self):
+        flow = self.pilot.flow()
+        with patch.object(flow.conversation, "current_conversation_id", return_value=None):
+            with self.assertRaisesRegex(RuntimeError, "LOGIN_CONTEXT_UNVERIFIED"):
+                flow.prepare_login("fixture-only")
         self.assertEqual(self.pilot.verified, 0)
-        self.assertEqual(self.pilot.github.read()[0], EMPTY)
+        self.assertEqual(self.pilot.github.read(), (EMPTY, "0"))
 
-    def test_existing_numeric_format_and_other_houses_are_preserved(self):
+    def test_older_format_is_still_read_and_arthur_cannot_write_another_household(self):
         legacy = LoginRecord.from_verified_at(START)
-        self.assertEqual(legacy.key, "20261202125201")
-        self.assertEqual(len(legacy.start), 12)
-        self.assertEqual(LoginRecord.parse(legacy.render()), legacy)
-        new = LoginRecord.from_verified_at(START, household="Arthur")
-        with self.assertRaises(LoginStoreError):
-            GitHubConnectorLoginFile("Joseph", link_id="fixture").prepare_update(
-                {"encoding": "utf-8", "content": EMPTY, "sha": "0"},
-                version="0", markdown=new.render(),
-            )
+        self.assertEqual((legacy.key, len(legacy.start)), ("20261202125201", 12))
+        for household in ("Joseph", "MOU", "Lilian"):
+            with self.subTest(household=household):
+                connector = GitHubConnectorLoginFile(household, link_id="fixture")
+                text, version = connector.read_result({"encoding": "utf-8", "content": legacy.render(), "sha": "0"})
+                self.assertEqual((LoginRecord.parse(text), version), (legacy, "0"))
+                with self.assertRaises(LoginStoreError):
+                    connector.prepare_update({"encoding": "utf-8", "content": EMPTY, "sha": "0"}, version="0",
+                                             markdown=LoginRecord.from_verified_at(START, household="Arthur").render())
+
+    def test_arthur_github_store_conditions_write_and_checks_only_target_file_history(self):
+        store = GitHubLoginStore()
+        store._token = "fixture-token"
+        record = LoginRecord.from_verified_at(START, household="Arthur")
+        operation_id = "1" * 32
+        message = f"Register Arthur login ({operation_id})"
+        with patch.object(store, "_request", side_effect=[{}, [{"commit": {"message": message}}]]) as request:
+            self.assertTrue(store.write_observed("Arthur", previous=EMPTY, version="previous", markdown=record.render(),
+                                                operation_id=operation_id))
+            self.assertTrue(store.latest_registration_is("Arthur", operation_id))
+        put, history = request.call_args_list
+        self.assertEqual(put.kwargs["payload"], {
+            "sha": "previous", "branch": "main", "message": message,
+            "content": base64.b64encode(record.render().encode()).decode(),
+        })
+        self.assertEqual(parse_qs(urlsplit(history.args[0]).query), {
+            "sha": ["main"], "path": ["login/Arthur登入檔.md"], "per_page": ["1"],
+        })
 
 
 if __name__ == "__main__":
     if sys.argv[1:2] == ["--fresh"]:
         pilot = Pilot(Path(sys.argv[2]))
-        value = pilot.flow().resume()
-        print(json.dumps({
-            "status": value.status, "account": value.auth.require_login(),
-            "expires_at": value.auth.expires_at.isoformat(), "password_calls": pilot.verified,
-        }))
+        flow = pilot.flow()
+        with patch.object(pilot.github, "read", wraps=pilot.github.read) as read:
+            value = flow.resume()
+        reply = next(flow.conversation.verified_replies_newest_first())
+        print(json.dumps({"status": value.status, "account": value.auth.require_login(),
+                          "key": reply.message.splitlines()[1], "expires_at": value.auth.expires_at.isoformat(),
+                          "github_reads": read.call_count, "password_calls": pilot.verified}))
     else:
         unittest.main(verbosity=2)
