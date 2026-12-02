@@ -5,7 +5,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-from test_arthur_login import Pilot
+from test_arthur_login import Pilot, VerifiedLoginReply
 from menu_work import MenuWork
 
 
@@ -51,6 +51,36 @@ class WorkTest(unittest.TestCase):
                 with self.subTest(menu=f"{number:02}"):
                     selected = self.run_counted_step(gh, (1, 0), lambda: self.work.start(f"{number:02}"))
                     self.assertEqual(selected, ("AR", number, None))
+
+    def test_arthur_readonly_12_uses_one_read_and_passes_only_scoped_auth(self):
+        original = next(self.flow.conversation.verified_replies_newest_first())
+        reply = VerifiedLoginReply(original.receipt, original.message.replace("\n", "  \n") + "\n\n☰ Menu")
+        seen = []
+
+        def select_target(auth):
+            seen.append(auth)
+            return auth.require_login(), auth.client_id, "fixture-target"
+
+        gate = self.flow.readonly_menu12_work(select_target)
+        with (patch.object(self.flow.conversation, "verified_replies_newest_first", return_value=iter([reply])),
+              patch.object(self.pilot.github, "read", wraps=self.pilot.github.read) as gh):
+            self.assertEqual(gate.start("12"), ("AR", "fixture-client", "fixture-target"))
+            with self.assertRaisesRegex(ValueError, "READONLY_MENU12_ONLY"):
+                gate.advance(12, payload={"action": "save"})
+            gh.assert_called_once_with("Arthur")
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(self.pilot.verified, 1)
+        gate.finish()
+        with self.assertRaises(PermissionError):
+            seen[0].require_login()
+
+    def test_arthur_readonly_12_preserves_waiting_selection_without_original_evidence(self):
+        other = self.pilot.flow("branch", inherited="original")
+        gate = other.readonly_menu12_work(lambda auth: self.fail("Opened 12 without original evidence"))
+        with patch.object(self.pilot.github, "read", side_effect=AssertionError("unexpected GitHub read")):
+            with self.assertRaisesRegex(PermissionError, "ORIGINAL_CONVERSATION_RECEIPT_UNAVAILABLE"):
+                gate.start(12)
+        self.assertEqual(gate.pending_selection.number, 12)
 
     def test_03_06_12_substeps_and_closure_make_no_login_queries(self):
         steps_by_menu = {

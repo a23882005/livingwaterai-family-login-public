@@ -224,10 +224,12 @@ class ArthurLoginTest(unittest.TestCase):
     def test_paste_quote_and_inherited_reply_do_not_authorize_or_logout(self):
         _, pending, result = self.pilot.login()
         text = "\n".join("> " + line for line in result.message.splitlines())
+        full = result.message.replace("\n", "  \n") + "\n\n☰ Menu"
         for label, item in {
             "pasted key": pending.receipt.key, "quoted reply": text,
-            "pasted full reply": result.message,
-            "branch": VerifiedLoginReply(pending.receipt, result.message),
+            "pasted full reply": full,
+            "branch": VerifiedLoginReply(pending.receipt, full),
+            "other chat": VerifiedLoginReply(pending.receipt, full),
         }.items():
             flow = self.pilot.flow(label)
             with (self.subTest(label=label),
@@ -238,13 +240,59 @@ class ArthurLoginTest(unittest.TestCase):
 
     def test_visible_number_must_be_the_only_second_line_and_match_its_receipt(self):
         flow, pending, result = self.pilot.login()
-        for message in (f"{HEADER} {pending.record.key}", HEADER, result.message + "\n" + pending.record.key,
-                        f"{HEADER}\nArthur20261202125202", result.message.replace("：", ":")):
+        for message in (f"{HEADER} {pending.record.key}", HEADER,
+                        f"{result.message} ☰ Menu", f"{HEADER}\n\n{pending.record.key}",
+                        f"{HEADER}\nArthur20261202125202", result.message.replace("：", ":"),
+                        f"前言\n{result.message}", "> " + result.message):
             item = VerifiedLoginReply(pending.receipt, message)
             with (self.subTest(message=message),
                   patch.object(flow.conversation, "verified_replies_newest_first", return_value=iter([item])),
                   patch.object(self.pilot.github, "read", side_effect=AssertionError("unexpected GitHub read"))):
                 self.assertEqual(flow.authorize_work().status, "ORIGINAL_CONVERSATION_RECEIPT_UNAVAILABLE")
+
+    def test_original_reply_format_matches_the_visible_header_and_uses_one_github_read(self):
+        flow, pending, result = self.pilot.login()
+        key = pending.record.key
+        for message in (
+            result.message,
+            f"{HEADER}  \n{key}",
+            f"{HEADER}\\\r\n{key}\r\n\r\n☰ Menu",
+            f"{HEADER}  \n{key}\n\n歡迎回來！\n\n☰ Menu\n💡 操作小幫手",
+            f"{HEADER}  \n{key}\n\n🍎 12｜持倉健檢\n接續待辦",
+        ):
+            reply = VerifiedLoginReply(pending.receipt, message)
+            with (self.subTest(message=message),
+                  patch.object(flow.conversation, "verified_replies_newest_first", return_value=iter([reply])),
+                  patch.object(self.pilot.github, "read", wraps=self.pilot.github.read) as read):
+                authorized = flow.authorize_work()
+                self.assertEqual(authorized.status, "MENU_WORK_AUTHORIZED")
+                self.assertEqual(authorized.auth.expires_at, pending.receipt.expires_at)
+                read.assert_called_once_with("Arthur")
+        self.assertEqual(self.pilot.verified, 1)
+
+    def test_registration_confirms_the_same_receipt_in_a_rendered_reply(self):
+        flow = self.pilot.flow()
+        pending = flow.prepare_login("fixture-only")
+        save_reply = flow.conversation.record_verified_login
+
+        def render_reply(reply):
+            save_reply(replace(reply, message=reply.message.replace("\n", "  \n") + "\n\n☰ Menu"))
+
+        with patch.object(flow.conversation, "record_verified_login", side_effect=render_reply):
+            result = flow.retry_login()
+        self.assertEqual(result.status, "LOGIN_CONFIRMED")
+        self.assertEqual(result.message.splitlines(), [HEADER, pending.record.key])
+
+    def test_unreadable_latest_verified_reply_does_not_fall_back(self):
+        flow, pending, result = self.pilot.login()
+
+        def replies():
+            yield VerifiedLoginReply(pending.receipt, "回件缺少第二行")
+            yield VerifiedLoginReply(pending.receipt, result.message)
+
+        with (patch.object(flow.conversation, "verified_replies_newest_first", side_effect=replies),
+              patch.object(self.pilot.github, "read", side_effect=AssertionError("unexpected GitHub read"))):
+            self.assertEqual(flow.authorize_work().status, "ORIGINAL_CONVERSATION_RECEIPT_UNAVAILABLE")
 
     def test_latest_verified_reply_is_the_only_candidate_even_if_older_key_would_work(self):
         flow, old, _ = self.pilot.login()

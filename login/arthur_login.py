@@ -8,6 +8,7 @@ from uuid import uuid4
 
 from family_login_check import LoginRecord, LoginStore
 from family_login_store import LoginStoreError
+from menu_work import BoundWorkAuthorization, MenuWork
 
 HOUSEHOLD = "Arthur"
 ACCOUNT = "AR"
@@ -31,9 +32,13 @@ class VerifiedLoginReply:
 
 def _read_login_number(message: str) -> str | None:
     lines = message.splitlines()
-    if len(lines) != 2 or lines[0] != _SUCCESS_HEADER:
+    if len(lines) < 2:
         return None
-    return lines[1] if re.fullmatch(r"Arthur[0-9]{14}", lines[1]) else None
+    header = lines[0].rstrip(" \t").removesuffix("\\")
+    if header != _SUCCESS_HEADER:
+        return None
+    key = lines[1].rstrip(" \t")
+    return key if re.fullmatch(r"Arthur[0-9]{14}", key) else None
 
 
 @dataclass(frozen=True, repr=False)
@@ -44,7 +49,7 @@ class PreparedLogin:
 
 
 class ConversationEvidence(Protocol):
-    """Store and load evidence using the host's current and original chat identities."""
+    """Store and load evidence using identities authenticated by the chat host."""
 
     def current_conversation_id(self) -> str | None: ...
 
@@ -57,7 +62,12 @@ class ConversationEvidence(Protocol):
         """Record the verified success reply and its original chat identity."""
 
     def verified_replies_newest_first(self) -> Iterable[VerifiedLoginReply]:
-        """Yield verified login replies in reverse chat order, preserving their original authorship."""
+        """Yield host-verified password confirmations in reverse order.
+
+        Bind the original assistant message to its verification and originating
+        chat. A displayed transcript alone cannot supply this binding. Never
+        promote quoted, pasted or inherited messages to this chat's evidence.
+        """
 
 
 class ArthurRegistrationStore(LoginStore, Protocol):
@@ -88,6 +98,17 @@ class Outcome:
     status: str
     message: str | None = None
     auth: ArthurMenuAuthorization | None = None
+
+
+class _ReadOnlyMenu12:
+    def __init__(self, auth: BoundWorkAuthorization, select_target: Callable[[BoundWorkAuthorization], object]):
+        self.auth = auth
+        self.select_target = select_target
+
+    def select(self, number, *, payload=None):
+        if number != 12 or payload is not None:
+            raise ValueError("ARTHUR_READONLY_MENU12_ONLY")
+        return self.select_target(self.auth)
 
 
 class ArthurLogin:
@@ -163,7 +184,7 @@ class ArthurLogin:
         reply = VerifiedLoginReply(receipt, f"{_SUCCESS_HEADER}\n{receipt.key}")
         try:
             self.conversation.record_verified_login(reply)
-            if self._latest_reply() != reply:
+            if self._verified_receipt() != receipt:
                 return Outcome("CONVERSATION_RECEIPT_PENDING")
         except OSError:
             return Outcome("CONVERSATION_RECEIPT_PENDING")
@@ -228,6 +249,17 @@ class ArthurLogin:
         """Retain the Menu 12 entry result contract."""
         result = self.authorize_work()
         return replace(result, status="MENU12_AUTHORIZED") if result.auth else result
+
+    def readonly_menu12_work(self, select_target: Callable[[BoundWorkAuthorization], object]) -> MenuWork:
+        """Bind the official target reader to an authorized bare Menu 12 selection."""
+        return MenuWork(
+            account=ACCOUNT,
+            client_id=self.client_id,
+            current_context=self.conversation.current_conversation_id,
+            authorize_entry=self.authorize_work,
+            build_menu=lambda auth: _ReadOnlyMenu12(auth, select_target),
+            logout=self.logout,
+        )
 
     def logout(self) -> Outcome:
         receipt = self._verified_receipt()
